@@ -1,6 +1,6 @@
 ---
 name: social-science-km
-description: Coordinate a social-science paper knowledge-management workflow. Use when users want to turn source PDFs or documents into a MarkItDown-processed `raw/` folder, compile them into a `wiki/` knowledge base with llm-wiki, and build/query a local RAG index with social-science-rag.
+description: Coordinate a social-science paper knowledge-management workflow. Use when users want to turn source PDFs or documents into a MarkItDown-processed `raw/` folder, compile them into a `wiki/` knowledge base with llm-wiki, and build/query a local RAG index with SiliconFlow-rag.
 ---
 
 # Social Science Knowledge Management
@@ -9,7 +9,7 @@ Use this skill as the coordinator for a three-step social-science paper knowledg
 
 1. Convert source documents to Markdown with `markitdown`, writing the processed Markdown into the knowledge-base wiki's `raw/` directory.
 2. Compile that `raw/` into a persistent `wiki/` knowledge base with `llm-wiki`.
-3. Build and query a local RAG index from that `raw/` with `social-science-rag`.
+3. Build and query a local RAG index from that `raw/` with `SiliconFlow-rag`.
 
 Do not create a separate `资料md/` layer. In this workflow, `wiki/raw/` is the single bottom-layer text store.
 
@@ -33,10 +33,10 @@ Use this fixed directory contract:
 │   ├── concepts/                     ← llm-wiki 编译的概念页
 │   ├── comparisons/                  ← llm-wiki 编译的比较页
 │   └── queries/                      ← llm-wiki 存档的查询结果
-└── 检索索引/                         ← RAG 本地索引（由 social-science-rag 维护）
+└── 检索索引/                         ← RAG 本地索引（由 SiliconFlow-rag 维护）
 ```
 
-Treat `<source-folder>（知识库）/` as the project root when running commands. Set `WIKI_PATH` to `<知识库>/wiki/` so that `llm-wiki` operates on the correct wiki directory. `social-science-rag` indexes `wiki/raw/` (relative to the project root) and stores embeddings in `检索索引/`.
+Treat `<source-folder>（知识库）/` as the project root when running commands. Set `WIKI_PATH` to `<知识库>/wiki/` so that `llm-wiki` operates on the correct wiki directory. `SiliconFlow-rag` indexes `wiki/raw/` (relative to the project root) and stores embeddings in `检索索引/`.
 
 Do not place `raw/`, `wiki/`, or `检索索引/` beside the source folder's parent directory, and do not put the knowledge-base folder inside the source folder. Keeping source and knowledge-base folders as siblings prevents converted Markdown, wiki files, and index files from being scanned again as source material.
 
@@ -84,26 +84,26 @@ Validation:
 
 ## Step 3: Build Or Query RAG
 
-Use `social-science-rag`.
+Use `SiliconFlow-rag`.
 
-Before the first real RAG build or query, make sure `SILICONFLOW_API_KEY` is configured in the environment or saved in the local private config `~/.codex/social-science-rag/config.json`. If it is missing, ask the user for a SiliconFlow API key, explain that raw Markdown chunks/questions will be sent to SiliconFlow for embeddings, and save it only locally if the user wants reuse. Never write a real key into repository files because the skills repo may be uploaded.
+Before the first real RAG build or query, make sure `SILICONFLOW_API_KEY` is configured in the environment or saved in the local private config `~/.codex/SiliconFlow-rag/config.json`. If it is missing, ask the user for a SiliconFlow API key, explain that raw Markdown chunks/questions will be sent to SiliconFlow for embeddings, and save it only locally if the user wants reuse. Never write a real key into repository files because the skills repo may be uploaded.
 
 Build or refresh the index after `wiki/raw/` changes, running from the project root (`<知识库>/`):
 
 ```bash
-python skills/social-science-rag/scripts/build_index.py --md-dir wiki/raw --index-dir 检索索引
+python skills/SiliconFlow-rag/scripts/build_index.py --md-dir wiki/raw --index-dir 检索索引
 ```
 
 Query without rerank by default:
 
 ```bash
-python skills/social-science-rag/scripts/query_index.py --index-dir 检索索引 --question "用户的问题"
+python skills/SiliconFlow-rag/scripts/query_index.py --index-dir 检索索引 --question "用户的问题"
 ```
 
 Use rerank only when the user explicitly asks for better ordering, precise ranking, rerank mode, or use of the rerank model:
 
 ```bash
-python skills/social-science-rag/scripts/query_index.py --index-dir 检索索引 --question "用户的问题" --rerank
+python skills/SiliconFlow-rag/scripts/query_index.py --index-dir 检索索引 --question "用户的问题" --rerank
 ```
 
 Validation:
