@@ -12,7 +12,23 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 RAW_DIR = SCRIPT_DIR / "wiki" / "raw"
 INDEX_DIR = SCRIPT_DIR / "检索索引"
 MANIFEST = INDEX_DIR / "manifest.json"
-QUERY_SCRIPT = Path("D:/hermes/skills/research/SiliconFlow-rag/scripts/query_index.py")
+
+
+def find_query_script() -> Path:
+    candidates = [
+        SCRIPT_DIR / "skills" / "SiliconFlow-rag" / "scripts" / "query_index.py",
+        SCRIPT_DIR / "skills-hermes" / "research" / "SiliconFlow-rag" / "scripts" / "query_index.py",
+        Path.home() / ".codex" / "skills" / "SiliconFlow-rag" / "scripts" / "query_index.py",
+        Path.home() / ".hermes" / "skills" / "research" / "SiliconFlow-rag" / "scripts" / "query_index.py",
+        Path("D:/hermes/skills/research/SiliconFlow-rag/scripts/query_index.py"),
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    raise SystemExit("Cannot find SiliconFlow-rag query_index.py; install/update the skill first.")
+
+
+QUERY_SCRIPT = find_query_script()
 
 SKIP_NAMES = {"_conversion_failures.md", "_conversion_manifest.md", "_主题索引.md"}
 
