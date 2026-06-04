@@ -12,3 +12,5 @@
 ## 辨析（Comparisons）
 
 ## 查询存档（Queries）
+
+## 综述（Synthesis）
