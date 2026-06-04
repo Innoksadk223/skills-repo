@@ -43,6 +43,18 @@ skill-name/
 └── templates/
 ```
 
+## 适用判断
+
+管道模块不是唯一解法。根据 skill 的性质选择：
+
+| 场景 | 模式 | 例子 |
+|------|------|------|
+| 线性管线，步骤有先后依赖，需要断点续跑 | **管道模块**（本技能） | 论文写作：研究→大纲→正文→润色 |
+| 操作独立，每次只做一件事，无前后依赖 | **渐进披露**（references/ 按操作拆分，按需加载） | 知识库：ingest / query / lint 互不依赖 |
+| 简单工具，≤3 步，SKILL.md < 200 行 | **不拆** | 单个脚本包装、简单格式转换 |
+
+**不需要管道模块的信号：** 操作之间无前后依赖、不需要断点续跑、SKILL.md 短且稳定。
+
 ## SKILL.md 的职责
 
 **只做两件事**：列出模块清单、写决策树。**不是**写执行细节。格式见 [templates/scheduler.md](templates/scheduler.md)。
@@ -56,6 +68,15 @@ skill-name/
 | init → edit → package 流程 | edit 阶段的模块拆分 |
 | YAML / description | SKILL.md 调度器写法 |
 | 打包和发布 | 模块契约和断点设计 |
+
+## 场景入口
+
+| 你要做什么 | 加载 |
+|-----------|------|
+| 新建 skill，设计模块结构 | `templates/module.md` + `templates/scheduler.md` |
+| 重构现有 skill，拆模块 | `references/anti-patterns.md` → `references/real-example.md` |
+| 实现断点续跑、state/ 读写 | `references/runtime.md` |
+| 排查设计问题 | `references/anti-patterns.md` |
 
 ## 参考
 

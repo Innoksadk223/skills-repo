@@ -6,7 +6,10 @@
 
 **后果**：每次加载花 2000+ token，改一个小步骤 Agent 要重读全文
 
-**修正**：SKILL.md 只留调度逻辑（< 100 行），具体步骤拆分到 `references/M1_*.md`
+**修正**（选对模式）：
+- **管线型 skill**（步骤线性依赖，需断点续跑）→ 拆到 `references/M*.md`，SKILL.md 只留调度器（本技能的管道模块模式）
+- **操作型 skill**（操作独立，无前后依赖）→ 按操作拆到 `references/`，SKILL.md 保留入口表（skill-creator 的渐进披露模式）
+- 两者区别见 SKILL.md → 适用判断
 
 ---
 
