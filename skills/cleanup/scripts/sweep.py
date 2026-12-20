@@ -31,7 +31,8 @@ HEADER_ALIASES = {
 }
 # 绝不清理的顶层目录与目录本身
 PROTECTED_PATHS = ("/", "/Users", "/Applications", "/System", "/Library", "/usr", "/bin", "/sbin",
-                   "/etc", "/var", "/private", "/opt", "/tmp", "/dev", "/proc")
+                   "/etc", "/var", "/private", "/opt", "/tmp", "/dev", "/proc",
+                   "/Volumes", "/home", "/root")
 
 
 def parse_time(text):
@@ -236,6 +237,11 @@ def run(ledger_path, trash_log_path, dry_run):
                           "status": "rejected", "reason": reason})
             continue
         exists = os.path.lexists(path)
+        if exists and os.path.islink(path):
+            kept_lines.append(line)
+            items.append({"path": path, "project": project, "tier": tier, "due": due_text,
+                          "status": "rejected", "reason": "symlink"})
+            continue
         if dry_run:
             items.append({"path": path, "project": project, "tier": tier, "due": due_text,
                           "status": "would_trash" if exists else "would_drop"})
@@ -272,12 +278,22 @@ def run(ledger_path, trash_log_path, dry_run):
     dropped = [it for it in items if it["status"] == "missing"]
     if dry_run:
         summary += f"（dry-run：将清 {would}，台账未改）"
+    if dry_run and would:
+        summary += " ｜ 将清：" + "；".join(
+            it["path"] for it in items if it["status"] in ("would_trash", "would_drop"))
     if moved:
         where = "；".join(f'{it["path"]} → {it["trash_path"]}' for it in moved)
         label = "已移入废纸篓" if sys.platform == "darwin" else "已移入回收站/废纸篓"
         summary += f" ｜ {label}：{where}"
     if dropped:
         summary += " ｜ 文件已不存在，仅删条目：" + "；".join(it["path"] for it in dropped)
+    rejected = [it for it in items if it["status"] == "rejected"]
+    failed = [it for it in items if it["status"] == "error"]
+    if rejected:
+        summary += " ｜ 跳过异常行：" + "；".join(
+            f'{it["path"] or "(空)"}（{it["reason"]}）' for it in rejected)
+    if failed:
+        summary += " ｜ 处理失败：" + "；".join(f'{it["path"]}（{it["reason"]}）' for it in failed)
     return {
         "due": due,
         "cleared": cleared,
