@@ -21,6 +21,8 @@ python3 ~/.agents/skills/cleanup/scripts/sweep.py
 
 它读台账 `~/.agents/cleanup-ledger.md`，把到期条目移入废纸篓/回收站并删掉已处理行，输出一行 `到期 N / 清 N / 留 N`。说明见下文「sweep 脚本」。
 
+三条触发，能挂就挂：① 每次 cleanup 开始先跑上面这条（所有宿主兜底）；② 宿主钩子（如 Alma `~/.config/alma/hooks.json` 的消息完成事件）调用同一脚本；③ macOS launchd 每天定时调同一脚本（`~/Library/LaunchAgents/com.alma.cleanup-sweep.plist`）。launchd 子进程读不到软链指向的受保护目录时（如 `~/Downloads`），把脚本复制到普通目录（如 `~/.agents/bin/cleanup-sweep.py`）并让 plist 指向副本；改动脚本后同步这份副本。
+
 ## 删除权分档
 
 | 档 | 类型 | 条件 |
