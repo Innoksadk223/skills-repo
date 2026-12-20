@@ -45,7 +45,8 @@
 | `playwright-cli` | 浏览器自动化（Playwright CLI + Skills） | [microsoft/playwright-cli](https://github.com/microsoft/playwright-cli) · `npm install -g @playwright/cli@latest` 后 `npx skills add microsoft/playwright-cli@playwright-cli` |
 | `ponytail` | 反过度工程：最懒且能用的解 | [DietrichGebert/ponytail](https://github.com/DietrichGebert/ponytail) · `npx skills add https://github.com/DietrichGebert/ponytail --skill ponytail` |
 | `rtk` | CLI 输出压缩，降低 LLM token（工具，非 skill 包） | [rtk-ai/rtk](https://github.com/rtk-ai/rtk) · `brew install rtk` 后 `rtk init -g --agent hermes`（Claude/Codex 见上游） |
-| `ppt-agent` | PPT 全流程生成 | [Akxan/ppt-agent-skill](https://github.com/Akxan/ppt-agent-skill) · `npx skills add Akxan/ppt-agent-skill` |
+| `modern-web-guidance` | 查 HTML/CSS 与客户端 JS 的现代最佳实践，写界面前先检索 | [GoogleChrome/modern-web-guidance](https://github.com/GoogleChrome/modern-web-guidance) · `npx modern-web-guidance@latest install`（交互向导，需 Node 22+） |
+| `ppt-master` | AI 生成可编辑 PPTX：从文档或主题生成、页面重建、美化、模板填充 | [hugohe3/ppt-master](https://github.com/hugohe3/ppt-master) · `git clone https://github.com/hugohe3/ppt-master.git` 后 `pip install -r requirements.txt`（也可 `npx skills add hugohe3/ppt-master`，仍需补装依赖） |
 
 ## 目录结构
 
