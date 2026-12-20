@@ -106,9 +106,38 @@ def unique_dest(directory, name):
     return candidate
 
 
+TRASH_UNKNOWN = "见废纸篓（可能改名）"
+MOUNT_PREFIXES_LINUX = ("/run/media/", "/media/", "/mnt/")
+
+
+def _trash_entries(trashed):
+    try:
+        return set(os.listdir(trashed))
+    except OSError:
+        return set()
+
+
+def _new_trash_dest(trashed, before, name):
+    """对比删除前后的废纸篓，返回新增条目路径；定位不到就返回说明文字，不写错路径。"""
+    new = sorted(_trash_entries(trashed) - before)
+    if not new:
+        return TRASH_UNKNOWN
+    if len(new) == 1:
+        return os.path.join(trashed, new[0])
+    if name in new:
+        return os.path.join(trashed, name)
+    base, _ = os.path.splitext(name)
+    related = [n for n in new if n.startswith(name) or (base and n.startswith(base))]
+    if len(related) == 1:
+        return os.path.join(trashed, related[0])
+    return TRASH_UNKNOWN
+
+
 def trash_macos(path):
     """优先用 Finder 删除（「放回原处」可用），失败退回 ~/.Trash 移动。"""
     trashed = os.path.expanduser("~/.Trash")
+    name = os.path.basename(path.rstrip("/"))
+    before = _trash_entries(trashed)
     try:
         escaped = path.replace("\\", "\\\\").replace('"', '\\"')
         script = f'tell application "Finder" to delete (POSIX file "{escaped}" as alias)'
@@ -116,11 +145,112 @@ def trash_macos(path):
     except Exception:
         pass
     if not os.path.lexists(path):
-        return os.path.join(trashed, os.path.basename(path.rstrip("/"))), "finder"
+        # Finder 遇重名会把条目改名（如「name 凌晨3.58.39.txt」），以实际新增条目为准
+        return _new_trash_dest(trashed, before, name), "finder"
     os.makedirs(trashed, exist_ok=True)
-    dest = unique_dest(trashed, os.path.basename(path.rstrip("/")))
+    dest = unique_dest(trashed, name)
     shutil.move(path, dest)
     return dest, "trash-dir"
+
+
+def unmounted_volume(path):
+    """路径所在卷/盘当前未挂载时返回卷根（如 /Volumes/X、D:），否则返回 ''。"""
+    if sys.platform == "darwin":
+        m = re.match(r"^(/Volumes/[^/]+)", path)
+        if m:
+            root = m.group(1)
+            if not (os.path.isdir(root) and os.path.ismount(root)):
+                return root
+        return ""
+    if os.name == "nt":
+        m = re.match(r"^([A-Za-z]:)", path)
+        if m and not os.path.exists(m.group(1) + os.sep):
+            return m.group(1)
+        return ""
+    for prefix in MOUNT_PREFIXES_LINUX:
+        if path.startswith(prefix):
+            rest = [s for s in path[len(prefix):].split("/") if s]
+            for depth in (2, 1):
+                if len(rest) > depth and os.path.ismount(prefix + "/".join(rest[:depth])):
+                    return ""
+            return prefix + rest[0] if rest else prefix
+    return ""
+
+
+def missing_skip_reason(path):
+    """文件不存在时判断能否删行：卷未挂载或父目录不在就保留行。
+
+    返回 (reason, detail)；确实已不存在（父目录还在）返回 ("", "")。
+    """
+    vol = unmounted_volume(path)
+    if vol:
+        return "volume-unmounted", vol
+    parent = os.path.dirname(path.rstrip("/\\"))
+    if parent and not os.path.isdir(parent):
+        return "parent-missing", parent
+    return "", ""
+
+
+def acquire_lock(ledger_path):
+    """对台账加排他非阻塞锁（锁文件 <ledger>.lock）。
+
+    成功返回 (handle, True)；已被另一个 sweep 占用返回 (None, False)。
+    """
+    lock_path = ledger_path + ".lock"
+    parent = os.path.dirname(lock_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    try:
+        fh = open(lock_path, "a+", encoding="utf-8")
+    except OSError:
+        return None, False
+    try:
+        if os.name == "nt":
+            import msvcrt
+            if os.fstat(fh.fileno()).st_size == 0:
+                fh.write("\n")
+                fh.flush()
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fh, True
+    except OSError:
+        fh.close()
+        return None, False
+
+
+def release_lock(handle):
+    if handle is None:
+        return
+    try:
+        if os.name == "nt":
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    finally:
+        handle.close()
+
+
+def skipped_result(ledger_path, trash_log_path, dry_run):
+    return {
+        "skipped": True,
+        "due": 0,
+        "cleared": 0,
+        "kept": 0,
+        "dry_run": dry_run,
+        "would_clear": 0,
+        "ledger": ledger_path,
+        "trash_log": os.path.abspath(os.path.expanduser(trash_log_path)),
+        "items": [],
+        "line": "另一 sweep 正在跑，跳过",
+    }
 
 
 def trash_windows(path):
@@ -186,6 +316,18 @@ def append_trash_log(log_path, orig, dest, backend):
 
 def run(ledger_path, trash_log_path, dry_run):
     ledger_path = os.path.abspath(os.path.expanduser(ledger_path))
+    handle, locked = acquire_lock(ledger_path)
+    if not locked:
+        return skipped_result(ledger_path, trash_log_path, dry_run)
+    try:
+        result = _run_locked(ledger_path, trash_log_path, dry_run)
+        result.setdefault("skipped", False)
+        return result
+    finally:
+        release_lock(handle)
+
+
+def _run_locked(ledger_path, trash_log_path, dry_run):
     now = dt.datetime.now()
     kept_lines = []
     items = []
@@ -242,15 +384,26 @@ def run(ledger_path, trash_log_path, dry_run):
             items.append({"path": path, "project": project, "tier": tier, "due": due_text,
                           "status": "rejected", "reason": "symlink"})
             continue
-        if dry_run:
-            items.append({"path": path, "project": project, "tier": tier, "due": due_text,
-                          "status": "would_trash" if exists else "would_drop"})
-            changed = True
-            continue
         if not exists:
+            skip_reason, skip_detail = missing_skip_reason(path)
+            if skip_reason:
+                kept_lines.append(line)
+                items.append({"path": path, "project": project, "tier": tier, "due": due_text,
+                              "status": "skipped", "reason": skip_reason, "detail": skip_detail})
+                continue
+            if dry_run:
+                items.append({"path": path, "project": project, "tier": tier, "due": due_text,
+                              "status": "would_drop"})
+                changed = True
+                continue
             cleared += 1
             changed = True
             items.append({"path": path, "project": project, "tier": tier, "due": due_text, "status": "missing"})
+            continue
+        if dry_run:
+            items.append({"path": path, "project": project, "tier": tier, "due": due_text,
+                          "status": "would_trash"})
+            changed = True
             continue
         try:
             dest, backend = trash_path(path)
@@ -271,7 +424,7 @@ def run(ledger_path, trash_log_path, dry_run):
             fh.writelines(kept_lines)
         os.replace(tmp, ledger_path)
 
-    kept = sum(1 for it in items if it["status"] in ("kept", "rejected", "error"))
+    kept = sum(1 for it in items if it["status"] in ("kept", "rejected", "error", "skipped"))
     would = sum(1 for it in items if it["status"] in ("would_trash", "would_drop"))
     summary = f"到期 {due} / 清 {cleared} / 留 {kept}"
     moved = [it for it in items if it["status"] == "trashed"]
@@ -287,6 +440,11 @@ def run(ledger_path, trash_log_path, dry_run):
         summary += f" ｜ {label}：{where}"
     if dropped:
         summary += " ｜ 文件已不存在，仅删条目：" + "；".join(it["path"] for it in dropped)
+    skipped = [it for it in items if it["status"] == "skipped"]
+    if skipped:
+        summary += " ｜ 跳过（保留台账行）：" + "；".join(
+            f'{it["path"]}（{"卷未挂载" if it["reason"] == "volume-unmounted" else "父目录不在"}：{it["detail"]}）'
+            for it in skipped)
     rejected = [it for it in items if it["status"] == "rejected"]
     failed = [it for it in items if it["status"] == "error"]
     if rejected:

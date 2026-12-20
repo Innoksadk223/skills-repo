@@ -62,16 +62,19 @@ description: >
 
 `skills/cleanup/scripts/sweep.py`（Python 3，仅标准库）。判断归 AI，到期执行归脚本。
 
-- 读台账；到期时间 ≤ 现在的行，文件还在就移入废纸篓/回收站，已不存在就只删行；处理完重写台账，输出见流程第 1 步。
+- 读台账；到期时间 ≤ 现在的行，文件还在就移入废纸篓/回收站，处理完重写台账，输出见流程第 1 步。
+- 文件不在时先看卷和父目录：卷未挂载（macOS `/Volumes/<卷名>` 不在或不是挂载点、Windows 盘符不在）或父目录不在 → 保留该行、标 skipped；确认已不存在（父目录还在）才删行。
 - 落点走系统废纸篓，不直接 `rm`：macOS Finder（可「放回原处」，失败退回 `~/.Trash`）、Windows 回收站、Linux `gio trash` 或 XDG Trash。
-- 每移一个文件向 `~/.agents/cleanup-trash.log` 追加一行（时间、原路径、废纸篓路径、方式）；需要找回时先查这份日志。已删除的在废纸篓/回收站点「放回原处」，或按日志移回。
+- 每移一个文件向 `~/.agents/cleanup-trash.log` 追加一行（时间、原路径、废纸篓路径、方式）；需要找回时先查这份日志。已删除的在废纸篓/回收站点「放回原处」，或按日志移回。Finder 遇重名会自动改名（如「文件名 凌晨3.58.39.txt」）：日志落点以删除前后 `~/.Trash` 新增条目为准，定位不到就写「见废纸篓（可能改名）」，不写错路径。
+- 并发：台账读写全程持 `<台账>.lock` 排他锁（POSIX `fcntl.flock`，Windows `msvcrt`）；已有另一个 sweep 在跑时打印「另一 sweep 正在跑，跳过」并退出 0，不改台账。
 - 参数：`--dry-run` 只报不做；`--json` 机读；`--ledger PATH`、`--trash-log PATH` 供测试。
 - 只动台账里的绝对路径；拒绝根目录、主目录、相对路径、空路径、含 `..` 的路径、系统目录和符号链接，被拒的行原样留在台账。
+- 自测：`python3 ~/.agents/skills/cleanup/checks/test_sweep.py`（只动临时目录和自建废纸篓条目，不碰正式台账）。
 
 ### 触发配置（每台机器一次）
 
 1. 每次 cleanup 开始先跑 sweep（流程第 1 步），所有宿主兜底。
-2. 宿主钩子：Alma 在 `~/.config/alma/hooks.json` 的命令钩子调用同一脚本。
+2. 宿主钩子：Alma 在 `~/.config/alma/hooks.json` 的命令钩子调用同一脚本。`chat.message.didReceive` 在助手回复完成时触发（不是在收到用户消息时），所以用户说「先别删」时 sweep 不会抢在助手把台账行删掉之前把文件移走。
 3. 系统定时：macOS launchd 每天 04:15 调同一脚本（`~/Library/LaunchAgents/com.alma.cleanup-sweep.plist`）。
 4. 宿主进程读不到软链指向的受保护目录（如 `~/Downloads`）时：把脚本复制到 `~/.agents/bin/cleanup-sweep.py`，钩子和 plist 都指向副本；改动 `sweep.py` 后用 `cmp` 确认副本一致。
 
