@@ -1,38 +1,62 @@
-# 台账与自动清扫
+# 任务台账与清扫脚本
 
-## 待清理台账
+## 任务与台账
 
-- 位置 `~/.agents/cleanup-ledger.md`，全机一份，不分项目、不拆分；文件不存在时先建目录，写入表头行与分隔行。
-- 每行一条，竖线分隔：`| 路径 | 项目 | 档位 | 交付时间 | 到期时间 | 来源线程 | 说明 |`。时间为本地时间 `YYYY-MM-DD HH:MM`。
-- 路径写绝对路径；目录也可占一行，说明里写清用途与删除影响。
-- 项目填当前对话的项目或工作区名；拿不到填 cwd 的目录基名。
-- 交付时间写当前时间；到期时间 = 交付时间 + 24 小时（验收后删）、+ 3 天（仅脚本自动登记）或 + 7 天（只列清单）。自动行的文件身份标记由脚本维护，不手填、不删改。
-- 来源线程填当前线程标识或会话名；拿不到填 `-`，不编造。
-- 阶段收口时写入；按路径去重，已有该路径就沿用原行、不延长到期时间；直接删不进台账。
+- 台账位置：`~/.agents/cleanup-ledger.md`（全机共用一份，可用 `--ledger` 替换）。
+- 状态文件：`<台账>.tasks.json`，由脚本原子读写并记录候选身份与 `sha256` 摘要（仅小文件）；台账末尾的 `<!-- cleanup-task:v1:begin -->` 注释块只做展示，旧脚本会当作普通文本跳过，不会误删。
+- 状态键：`任务ID@工作区真实路径`，同会话多任务互不串扰；任务 ID 只允许 1–64 位字母数字及 `._:@-`。
+- 传统表格行（`验收后删` 24 小时、`自动清理` 72 小时、`只列清单` 7 天）继续兼容。
 
-## sweep 脚本
+## 任务命令
 
-`skills/cleanup/scripts/sweep.py`（Python 3，仅标准库）。普通模式只清到期行；`--alma-hook` 模式从标准输入读取当前回复事件，并补登记。
+```bash
+python3 ~/.agents/skills/cleanup/scripts/sweep.py \
+  --task 任务ID --action 动作 --root 工作区路径 [--source 会话ID] \
+  [--short PATH ...] [--work PATH ...] [--team PATH ...] [--protect PATH ...] \
+  [--dry-run] [--json]
+```
 
-- 读台账；到期时间 ≤ 现在的行，文件还在就移入废纸篓/回收站，处理完重写台账，输出 `到期 N / 清 N / 留 N`。
-- 文件不在时先看卷和父目录：卷未挂载（macOS `/Volumes/<卷名>` 不在或不是挂载点、Windows 盘符不在）或父目录不在 → 保留该行、标 skipped；确认已不存在（父目录还在）才删行。
-- 落点走系统废纸篓，不直接 `rm`：macOS Finder（可「放回原处」，失败退回 `~/.Trash`）、Windows 回收站、Linux `gio trash` 或 XDG Trash。
-- 每移一个文件向 `~/.agents/cleanup-trash.log` 追加一行（时间、原路径、废纸篓路径、方式）；需要找回时先查这份日志。已删除的在废纸篓/回收站点「放回原处」，或按日志移回。Finder 遇重名会自动改名（如「文件名 凌晨3.58.39.txt」）：日志落点以删除前后 `~/.Trash` 新增条目为准，定位不到就写「见废纸篓（可能改名）」，不写错路径。
-- 并发：台账读写全程持 `<台账>.lock` 排他锁（POSIX `fcntl.flock`，Windows `msvcrt`）；已有另一个 sweep 在跑时打印「另一 sweep 正在跑，跳过」并退出 0，不改台账。
-- 参数：`--dry-run` 只报不做；`--json` 机读；`--ledger PATH`、`--trash-log PATH` 供测试。
-- 只动台账里的绝对路径；拒绝根目录、主目录、相对路径、空路径、含 `..` 的路径、系统目录和符号链接。普通异常行保留；自动项到期时若身份信息损坏、文件已改写、被替换或变成链接，撤销该自动行，文件不动。
-- 自测：`python3 ~/.agents/skills/cleanup/checks/test_sweep.py`（使用隔离台账和模拟废纸篓）。操作系统不提供创建时间时，自动登记停用，原有台账清扫仍可用。
+| 动作 | 行为 |
+|---|---|
+| `begin` | 开工或返工，冻结旧清理直到下次 `deliver`；不解除显式 `hold`。 |
+| `deliver` | 交付后按 `short` 24h / `work` 72h / `team` 168h 重新计时；无新变更的重复交付不续期。 |
+| `hold` | 显式无限暂停，`begin` 和 `deliver` 都不会解除。 |
+| `resume` | 解除 `hold` 并按完整静默期重新计时；不代表验收。 |
+| `accept` | 仅限已交付且未 `hold` 的任务，把候选到期时间提前到现在，不删保护项；返工或 `hold` 中会拒绝。 |
+| `protect` | 独立加保护（支持文件或目录），不改期限、不交付、不算验收，并接管/移除同路径旧条目。 |
+| `status` | 只读查看状态、到期时间与保护项，不续期、不清理。 |
 
-### 触发配置（每台机器一次）
+- `--short` / `--work` / `--team` 只收工作区内普通文件（拒目录、符号链接链、硬链、越界路径和控制文件）。
+- 返工修改过文件后，旧登记的候选会在到期复核时因身份或摘要不符而保留并标记退役；如需纳入新版本，重新 `begin`/`deliver` 传入路径。
+- `--action` 命令只处理当前任务；无 `--action` 的普通 `sweep.py` 在锁内同时清扫传统台账行和所有已到期任务候选。
 
-1. 普通清扫执行 `python3 ~/.agents/skills/cleanup/scripts/sweep.py`。检查副本路径是否可读后再配置自动任务。
-2. 在 `~/.config/alma/hooks.json` 的 `hooks` 对象下，为 `chat.message.didReceive` 配置匹配 `.*` 的 command。把原 cleanup 命令替换为 `python3 "$HOME/.agents/bin/cleanup-sweep.py" --alma-hook >/dev/null`，`timeout` 设为 `15000`（毫秒）。保留其他命令，不要再并列旧清扫命令。不要把原始事件写入日志。
-3. 可选：用 macOS launchd 每天 04:15 调同一脚本，不带 `--alma-hook`（`~/Library/LaunchAgents/com.alma.cleanup-sweep.plist`）。
-4. 宿主进程读不到软链指向的受保护目录（如 `~/Downloads`）时：把脚本复制到 `~/.agents/bin/cleanup-sweep.py`，钩子和 plist 都指向副本；改动 `sweep.py` 后用 `cmp` 确认副本一致。
+## 回收与安全
 
-## 排查漏登记
+- 优先移入系统废纸篓/回收站，不直接 `rm`：macOS Finder（失败退回 `~/.Trash`）、Windows 回收站、Linux `gio trash` 或 XDG Trash。
+- 回收记录追加到 `~/.agents/cleanup-trash.log`；需要找回时先查这份日志或直接在废纸篓「放回原处」。
+- 卷未挂载或父目录缺失时保留记录、标跳过；确认文件已不存在才移除记录。
+- 台账与任务读写全程持 `<台账>.lock` 排他锁；并发冲突时打印「另一 sweep 正在跑，跳过」并退出 0。
+- 状态文件损坏时，普通清扫与钩子保守跳过，不删文件、不改台账、不补登自动项；需人工修复 `<台账>.tasks.json`。
 
-- 在助手回复完成时，用这一轮成功的文件操作与文件创建时间交叉核对。仅处理能定位到当前工作区的 `.tmp/` 内普通文件和过程用 `PLAN.md`（不区分大小写）。不扫历史会话，不追溯项目原有文件。要求操作系统提供文件出生时间，事件带工作区或本轮成功 Bash 返回唯一工作目录。只采信 Write 和 Bash 明确写入目标（例如 `> .tmp/out.json`），不从工具输出全文猜路径。只用 Write 且没有工作区字段、脚本内部动态拼路径等情况可能漏登。
-- 回复被中断、目录不明确或台账正在被另一轮清扫占用时，本轮可能没有登记。先核对台账，再决定是否手动处理。
-- 同会话仅回复保留指令时，可按既有自动记录撤销，不据此推断新文件。明确的保留路径若属于 `.tmp/` 或过程计划但文件不存在，优先防止误删：跳过当轮同类候选，撤销同会话、对应工作区内同类的自动登记。核对实际路径后再决定如何处理。
-- 排查时先用 `--dry-run`。使用隔离台账模拟到期，不要通过改动正式到期时间测试。
+## 触发配置（每台机器一次）
+
+1. 普通清扫：执行 `python3 ~/.agents/skills/cleanup/scripts/sweep.py`（可加 `--dry-run` 预演）。
+2. Alma 钩子：在 `~/.config/alma/hooks.json` 的 `hooks.chat.message.didReceive` 下配置匹配 `.*` 的 command：`python3 "$HOME/.agents/bin/cleanup-sweep.py" --alma-hook >/dev/null`，`timeout` 设为 `15000`（毫秒）。不要把原始事件写入日志。
+3. 可选定时：macOS launchd 每天 04:15 调同一脚本，不带 `--alma-hook`（`~/Library/LaunchAgents/com.alma.cleanup-sweep.plist`）。
+4. 若宿主读不到软链指向的受保护目录（如 `~/Downloads`），把脚本复制到 `~/.agents/bin/cleanup-sweep.py`，钩子和 plist 均指向副本；改动 `sweep.py` 后用 `cmp` 确认一致。
+
+## 与 Alma 钩子联动
+
+- 回复中单独写 `cleanup-task: 任务ID [工作区]`，或本轮成功执行 `sweep.py --task 任务ID --action begin|deliver`，且能唯一匹配工作区内已登记任务时，本轮新建的 `.tmp/` 文件和过程 `PLAN.md` 会直接挂到该任务下，不写旧式自动行。
+- 已被某任务以相同身份持有的路径，钩子不再补登；受任务 `protect` 保护的路径也不会补登，已有旧自动行会撤销。
+- 没有唯一任务关联证据时，退回旧式 72 小时自动登记。
+- 明确的保留路径若属于 `.tmp/` 或过程计划但文件不存在，跳过当轮同类候选，并撤销同会话同工作区内同类的旧自动登记。
+
+## 自测
+
+```bash
+python3 ~/.agents/skills/cleanup/checks/test_sweep.py
+python3 ~/.agents/skills/cleanup/checks/test_lifecycle.py
+```
+
+两套测试只使用工作树下临时目录、隔离台账和模拟废纸篓，不碰正式台账和系统废纸篓。
