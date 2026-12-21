@@ -17,4 +17,4 @@
 
 - 项目与通用经验的读写统一用 magic-context：`ctx_search` 按关键词或语义召回，`ctx_memory` 写入（分类 PROJECT_RULES／ARCHITECTURE／CONSTRAINTS／CONFIG_VALUES／NAMING）。换到无关项目仍成立的事实写成通用表述，让提升机制标为 ecosystem／universe。
 - 遇到错误先 `ctx_search` 回查；修复验证后把可复用经验写入 `ctx_memory`，未验证的只作候选。
-- 收尾、中断或重试时遵循 [cleanup](skills/cleanup/SKILL.md)：检查过程产物及相关历史遗留，包括旧备份和冗余副本；按用途与恢复价值判断，不确定则保留。直接删当次清；一次性制作工具与旧备份验收后删，未验收记台账、24 小时到期；历史文件与过程资料列台账、7 天到期。保护最终产品、可复用测试和用户资料。
+- 开工、返工和收尾时遵循 [cleanup](skills/cleanup/SKILL.md)。按任务保护后续修改和恢复所需资料，返工不算验收。清理期限以技能脚本为准。

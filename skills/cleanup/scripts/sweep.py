@@ -5,10 +5,24 @@
 台账列为：路径｜项目｜档位｜交付时间｜到期时间｜来源线程｜说明（按表头名取列，缺表头时按此顺序）。
 --alma-hook 从 stdin 读取 Alma chat.message.didReceive 事件，在内存中核对本轮证据后补登记
 本轮新建的 .tmp/ 普通文件和过程计划（72 小时）；事件里的消息、命令和回复内容不落盘。
+
+任务级静默清理（与旧台账共存）：
+  sweep.py --ledger P --trash-log P --json --task ID --action ACTION [--root ABS]
+           [--source THREAD] [--short PATH ...] [--work PATH ...] [--team PATH ...] [--protect PATH ...]
+  ACTION：begin（首次开始/返工，立刻冻结旧清理直到交付）、deliver（交付后统一重置该任务
+  仍有效候选的静默起点：short 24h / work 72h / team 168h；无新变更的重复 deliver 不续期）、
+  hold（无限暂停，begin/deliver 不清除）、resume（恢复计时）、accept（验收已交付版本，可提前
+  清理；返工未交付时拒绝）、protect（只加保护，不改期限、不交付、不算验收）、status（只读）。
+  进程内入口：sweep.run_task(ledger, trash_log, task, action, root, ...)；不带 --action 的
+  原 sweep 照常在锁内处理到期项（含任务候选），新任务命令只动本任务。
+  任务状态存在 <台账>.tasks.json，候选路径另写入台账注释块，旧脚本只当普通文本、不会误删；
+  状态文件缺失或损坏时一律保守处理：不登记、不删文件。
 """
 
 import argparse
+import copy
 import datetime as dt
+import hashlib
 import json
 import math
 import os
@@ -56,6 +70,23 @@ WORKSPACE_FIELDS = ("workspace", "workspacePath", "workspace_path", "workspaceRo
 MENTION_EXCLUDE = r"\s`\"'，。；、：:,;（）()\[\]<>|*?"
 THREAD_ID_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,128}$")
 DELETE_RE = re.compile(r"(?<!不要)(?<!勿)(?<!别)(?<!不)(?:删除|清理|移除|删掉|清掉)")
+
+# --- 任务级静默清理（旧台账/旧自动项共存）-----------------------------------
+TASK_ACTIONS = ("begin", "deliver", "hold", "resume", "accept", "protect", "status")
+TASK_TTL = {
+    "short": dt.timedelta(hours=24),
+    "work": dt.timedelta(hours=72),
+    "team": dt.timedelta(hours=168),
+}
+TASK_CATEGORIES = ("short", "work", "team")
+TASK_STATE_VERSION = 1
+TASK_ID_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,64}$")
+TASK_BLOCK_BEGIN = "<!-- cleanup-task:v1:begin -->"
+TASK_BLOCK_END = "<!-- cleanup-task:v1:end -->"
+TASK_BLOCK_PREFIX = "<!-- cleanup-task:v1 "
+TASK_LINE_RE = re.compile(r"^\s*cleanup-task\s*[:：]\s*(\S+)(?:\s+(\S.*?))?\s*$", re.IGNORECASE)
+TASK_TS_FMT = "%Y-%m-%d %H:%M:%S"
+DIGEST_LIMIT = 8 * 1024 * 1024
 
 
 def parse_time(text):
@@ -400,20 +431,16 @@ def _relative_category(root, path):
     return None
 
 
-def _check_auto_path(root, path):
-    """核对自动登记路径：在根内、无符号链接链、普通文件、非硬链。返回 (lstat, reason)。"""
-    if not root or not isinstance(root, str) or not os.path.isabs(root):
-        return None, "relative"
-    if not isinstance(path, str) or not os.path.isabs(path):
-        return None, "relative"
-    if "\x00" in path or "\n" in path or "\r" in path or "|" in path:
+def _walk_inside_root(root_n, path_n):
+    """核对路径：在根内、无符号链接链、普通文件、非硬链、不越界。返回 (lstat, reason)。"""
+    if "\x00" in path_n or "\n" in path_n or "\r" in path_n or "|" in path_n:
         return None, "malformed"
-    root_n = os.path.normpath(root)
-    path_n = os.path.normpath(path)
     if os.path.islink(root_n):
         return None, "root-symlink"
-    category = _relative_category(root_n, path_n)
-    if category is None:
+    try:
+        if os.path.commonpath([root_n, path_n]) != root_n or path_n == root_n:
+            return None, "outside"
+    except ValueError:
         return None, "outside"
     try:
         rel = os.path.relpath(path_n, root_n)
@@ -455,6 +482,24 @@ def _check_auto_path(root, path):
     except (OSError, ValueError):
         return None, "outside"
     return final_st, ""
+
+
+def _check_auto_path(root, path):
+    """核对自动登记路径：在根内、无符号链接链、普通文件、非硬链。返回 (lstat, reason)。"""
+    if not root or not isinstance(root, str) or not os.path.isabs(root):
+        return None, "relative"
+    if not isinstance(path, str) or not os.path.isabs(path):
+        return None, "relative"
+    if "\x00" in path or "\n" in path or "\r" in path or "|" in path:
+        return None, "malformed"
+    root_n = os.path.normpath(root)
+    path_n = os.path.normpath(path)
+    if os.path.islink(root_n):
+        return None, "root-symlink"
+    category = _relative_category(root_n, path_n)
+    if category is None:
+        return None, "outside"
+    return _walk_inside_root(root_n, path_n)
 
 
 def _birth_in_window(st, windows):
@@ -842,12 +887,60 @@ def _select_root(event, message):
     return None
 
 
+def _parse_task_lines(text):
+    """回复中单独的 `cleanup-task: ID [工作区]` 行：本轮新建自动项的唯一关联证据。"""
+    found = []
+    if not isinstance(text, str):
+        return found
+    for line in text.splitlines():
+        match = TASK_LINE_RE.match(line)
+        if not match:
+            continue
+        task_id = match.group(1).strip().strip("`\"'")
+        if not TASK_ID_RE.match(task_id):
+            continue
+        workspace = (match.group(2) or "").strip().strip("`\"'") or None
+        found.append((task_id, workspace))
+    return found
+
+
+def _parse_task_commands(parts):
+    """本轮成功的任务命令（sweep.py --task ID --action begin/deliver）也算关联证据。"""
+    found = []
+    if not isinstance(parts, list):
+        return found
+    for part in parts:
+        if not isinstance(part, dict) or not _is_success_bash(part):
+            continue
+        inp = part.get("input")
+        command = inp.get("command") if isinstance(inp, dict) else None
+        tokens = _shell_tokens(command)
+        if not tokens:
+            continue
+        task_id = None
+        action = None
+        for index, token in enumerate(tokens):
+            if token == "--task" and index + 1 < len(tokens):
+                task_id = tokens[index + 1]
+            elif token.startswith("--task="):
+                task_id = token.split("=", 1)[1]
+            elif token == "--action" and index + 1 < len(tokens):
+                action = tokens[index + 1]
+            elif token.startswith("--action="):
+                action = token.split("=", 1)[1]
+        if (isinstance(task_id, str) and action in ("begin", "deliver")
+                and TASK_ID_RE.match(task_id)):
+            found.append(task_id)
+    return found
+
+
 def build_hook_plan(event):
     """在内存里解析当前回复事件；返回 None 表示不是可处理事件。"""
     if not isinstance(event, dict) or event.get("hook") != "chat.message.didReceive":
         return None
     empty = {"root": None, "thread_id": "-", "entries": [],
-             "protections": [], "protected_candidates": [], "response_text": ""}
+             "protections": [], "protected_candidates": [], "response_text": "",
+             "task_lines": [], "task_commands": []}
     thread_id = _safe_thread_id(event)
     input_obj = event.get("input")
     if not isinstance(input_obj, dict):
@@ -862,11 +955,15 @@ def build_hook_plan(event):
     protections = _parse_protections(response_text, root) if root else []
     entries = []
     protected_candidates = []
+    task_lines = _parse_task_lines(response_text)
+    parts_raw = message.get("parts")
+    task_commands = _parse_task_commands(parts_raw if isinstance(parts_raw, list) else [])
     if not root:
         # 无 workspace/Bash 时不登记新条目；response_text 仅供同线程自动行解析保留指令
         return {"root": None, "thread_id": thread_id, "entries": [],
                 "protections": [], "protected_candidates": [],
-                "response_text": response_text}
+                "response_text": response_text,
+                "task_lines": task_lines, "task_commands": task_commands}
     candidates = {}
     parts = message.get("parts")
     if not isinstance(parts, list):
@@ -954,6 +1051,8 @@ def build_hook_plan(event):
         "protections": protections,
         "protected_candidates": protected_candidates,
         "response_text": response_text,
+        "task_lines": task_lines,
+        "task_commands": task_commands,
     }
 
 
@@ -1069,6 +1168,1015 @@ def append_trash_log(log_path, orig, dest, backend):
         pass
 
 
+# ---------------------------------------------------------------------------
+# 任务级静默清理：状态、身份、保护、到期
+# ---------------------------------------------------------------------------
+
+
+def state_path_for(ledger_path):
+    """任务状态文件与会话台账一一对应（由 --ledger 派生），旧脚本不读它。"""
+    return os.path.abspath(os.path.expanduser(ledger_path)) + ".tasks.json"
+
+
+def _fmt_dt(value):
+    return value.strftime(TASK_TS_FMT)
+
+
+def _resolve_now(now):
+    """统一时间入口：None/数值/datetime/字符串；便于测试注入确定性时间。
+
+    不对 dt.datetime 做 isinstance 判断，这样测试可以把 sweep.dt.datetime 换成桩。
+    """
+    if now is None or isinstance(now, bool):
+        return dt.datetime.now().replace(microsecond=0)
+    if isinstance(now, (int, float)):
+        return dt.datetime.fromtimestamp(now)
+    if isinstance(now, str):
+        parsed = parse_time(now)
+        if parsed is not None:
+            return parsed
+        return dt.datetime.now().replace(microsecond=0)
+    return now
+
+
+def _empty_state():
+    return {"version": TASK_STATE_VERSION, "tasks": {}}
+
+
+def _validate_task_record(key, record):
+    if not isinstance(record, dict):
+        return False
+    task = record.get("task")
+    root = record.get("root")
+    if not isinstance(task, str) or not isinstance(root, str) or not os.path.isabs(root):
+        return False
+    if record.get("phase") not in ("open", "begun", "delivered", "accepted"):
+        return False
+    candidates = record.get("candidates")
+    if not isinstance(candidates, list):
+        return False
+    for cand in candidates:
+        if not isinstance(cand, dict):
+            return False
+        path = cand.get("path")
+        if not isinstance(path, str) or not os.path.isabs(path):
+            return False
+        if cand.get("category") not in TASK_CATEGORIES:
+            return False
+        if cand.get("state") not in ("pending", "protected", "retired"):
+            return False
+    protect = record.get("protect")
+    if protect is not None and not isinstance(protect, list):
+        return False
+    return True
+
+
+def load_task_state(ledger_path):
+    """读取任务状态；返回 (state, status)，status 为 ok / missing / corrupt。
+
+    损坏一律不改写、不据此删除任何文件。
+    """
+    path = state_path_for(ledger_path)
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = fh.read()
+    except FileNotFoundError:
+        return _empty_state(), "missing"
+    except OSError:
+        return _empty_state(), "corrupt"
+    if not raw.strip():
+        return _empty_state(), "missing"
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return _empty_state(), "corrupt"
+    if not isinstance(data, dict) or not isinstance(data.get("tasks"), dict):
+        return _empty_state(), "corrupt"
+    tasks = data["tasks"]
+    for key, record in tasks.items():
+        if not isinstance(key, str) or not _validate_task_record(key, record):
+            return _empty_state(), "corrupt"
+    state = _empty_state()
+    state["tasks"] = tasks
+    return state, "ok"
+
+
+def save_task_state(ledger_path, state):
+    """原子写状态文件；失败返回 False（调用方不应继续删除文件）。"""
+    path = state_path_for(ledger_path)
+    parent = os.path.dirname(path)
+    tmp = path + f".sweep-{os.getpid()}.tmp"
+    try:
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, ensure_ascii=False, indent=1, sort_keys=True)
+            fh.write("\n")
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        try:
+            if os.path.lexists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        return False
+
+
+def _task_key(task, root):
+    return f"{task}@{root}"
+
+
+def _safe_task_root(root):
+    """工作区根：绝对路径、目录、非符号链接；返回真实路径用于隔离。"""
+    if root is None:
+        root = os.getcwd()
+    if not isinstance(root, str) or not root.strip():
+        return None
+    value = _valid_root(root.strip())
+    if not value:
+        return None
+    try:
+        real = os.path.realpath(value)
+    except OSError:
+        return None
+    if not os.path.isdir(real):
+        return None
+    return real
+
+
+def _controls(ledger_path, trash_log_path):
+    ledger = os.path.abspath(os.path.expanduser(ledger_path))
+    trash_log = os.path.abspath(os.path.expanduser(trash_log_path))
+    state = state_path_for(ledger)
+    return {
+        ledger, trash_log, state,
+        ledger + ".lock", state + ".lock", trash_log + ".lock",
+    }
+
+
+def _is_control_path(path, controls):
+    """控制文件（台账/状态/废纸篓日志/锁）与版本库内部路径一律不删。"""
+    if not isinstance(path, str) or not path:
+        return True
+    norm = os.path.normpath(path)
+    if norm in controls:
+        return True
+    parts = norm.split(os.sep)
+    if ".git" in parts or ".hg" in parts or ".svn" in parts:
+        return True
+    return False
+
+
+def _stat_meta(st):
+    return {
+        "dev": int(st.st_dev),
+        "ino": int(st.st_ino),
+        "mtime_ns": int(st.st_mtime_ns),
+        "size": int(st.st_size),
+        "birth_ns": int(_birthtime_ns(st) or 0),
+    }
+
+
+def _content_digest(path):
+    """小文件内容摘要；拿不到返回 ''（不改判为变更）。"""
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > DIGEST_LIMIT:
+            return ""
+        digest = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                digest.update(chunk)
+        return "sha256:" + digest.hexdigest()
+    except OSError:
+        return ""
+
+
+def _meta_matches(meta, st):
+    if not isinstance(meta, dict):
+        return False
+    for key, actual in (("dev", st.st_dev), ("ino", st.st_ino),
+                        ("mtime_ns", st.st_mtime_ns), ("size", st.st_size)):
+        try:
+            expected = int(meta.get(key))
+        except (TypeError, ValueError):
+            return False
+        if expected != int(actual):
+            return False
+    birth = _birthtime_ns(st)
+    stored = meta.get("birth_ns") or 0
+    if stored and birth is not None:
+        try:
+            if int(stored) != int(birth):
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
+def _candidate_identity_ok(cand, path, st):
+    meta = cand.get("meta")
+    if not _meta_matches(meta, st):
+        return False
+    digest = meta.get("digest") or ""
+    if digest:
+        current = _content_digest(path)
+        if current and current != digest:
+            return False
+    return True
+
+
+def _check_task_path(root, path):
+    """任务候选路径核对：工作区内普通文件、无符号链接链、非多链接。返回 (lstat, reason)。"""
+    if not root or not isinstance(root, str) or not os.path.isabs(root):
+        return None, "relative"
+    if not isinstance(path, str) or not os.path.isabs(path):
+        return None, "relative"
+    return _walk_inside_root(os.path.normpath(root), os.path.normpath(path))
+
+
+def _display_path(path):
+    return str(path).replace("\n", " ").replace("\r", " ")
+
+
+def _task_protections(record):
+    """任务保护项：路径本身及其下所有文件都受保护（前缀语义）。"""
+    entries = []
+    for raw in record.get("protect") or []:
+        if not isinstance(raw, str) or not os.path.isabs(raw):
+            continue
+        norm = os.path.normpath(raw)
+        if norm in PROTECTED_PATHS:
+            continue
+        entries.append((norm, True))
+    return entries
+
+
+def _resolve_task_path(root, raw):
+    """把候选/保护参数解析成绝对路径；拒绝相对、越界、控制字符。"""
+    if not isinstance(raw, str):
+        return None
+    raw = raw.strip()
+    if not raw or "\x00" in raw or "\n" in raw or "\r" in raw or "|" in raw:
+        return None
+    if raw.startswith("~"):
+        return None
+    if any(ch in raw for ch in "*?[]{}"):
+        return None
+    if not os.path.isabs(raw):
+        raw = os.path.join(root, raw)
+    norm = os.path.normpath(raw)
+    if not os.path.isabs(norm):
+        return None
+    return norm
+
+
+def _task_block_reason(record):
+    if record.get("hold"):
+        return "hold"
+    if record.get("frozen"):
+        return "frozen"
+    return ""
+
+
+def _new_task_record(task_id, root, source, now):
+    return {
+        "task": task_id,
+        "root": root,
+        "source": _safe_cell(source or "-"),
+        "phase": "open",
+        "hold": False,
+        "hold_since": None,
+        "frozen": False,
+        "created": _fmt_dt(now),
+        "updated": _fmt_dt(now),
+        "begun_at": None,
+        "delivered_at": None,
+        "accepted_at": None,
+        "anchor": None,
+        "marker": 0,
+        "delivered_marker": None,
+        "protect": [],
+        "candidates": [],
+    }
+
+
+def _candidate_due(record, category):
+    """静默起点只由任务锚点决定；未交付/返工冻结期间没有到期时间。"""
+    anchor = parse_time(record.get("anchor") or "")
+    if anchor is None or record.get("frozen"):
+        return None
+    return _fmt_dt(anchor + TASK_TTL[category])
+
+
+def _register_candidates(record, items, now, controls):
+    """登记/更新候选；身份一致的重复登记不延期、不算变更。返回 (added, updated, rejected)。"""
+    added = updated = rejected = 0
+    root = record["root"]
+    by_path = {c["path"]: c for c in record["candidates"]}
+    for path, category in items:
+        if _is_control_path(path, controls):
+            rejected += 1
+            continue
+        st, reason = _check_task_path(root, path)
+        if reason:
+            rejected += 1
+            continue
+        meta = _stat_meta(st)
+        meta["digest"] = _content_digest(path)
+        current = by_path.get(path)
+        if current is not None and current.get("state") != "retired":
+            same = (_meta_matches(current.get("meta"), st)
+                    and (current.get("meta") or {}).get("digest") == meta["digest"])
+            if same and current.get("category") == category:
+                continue
+            if same and current.get("category") != category:
+                current["category"] = category
+                current["due"] = _candidate_due(record, category)
+                record["marker"] = int(record.get("marker") or 0) + 1
+                updated += 1
+                continue
+        cand = {
+            "path": path,
+            "category": category,
+            "state": "pending",
+            "registered": _fmt_dt(now),
+            "delivered": None,
+            "due": _candidate_due(record, category),
+            "meta": meta,
+            "reason": "",
+        }
+        if current is not None:
+            record["candidates"] = [c for c in record["candidates"] if c["path"] != path]
+            record["candidates"].append(cand)
+            by_path[path] = cand
+            updated += 1
+        else:
+            record["candidates"].append(cand)
+            by_path[path] = cand
+            added += 1
+        record["marker"] = int(record.get("marker") or 0) + 1
+    return added, updated, rejected
+
+
+def _add_protect_paths(record, paths, root, controls):
+    """独立保护：只登记保护项，不动期限、不改交付状态、不算验收。"""
+    existing = {os.path.normpath(p) for p in record.get("protect") or []
+                if isinstance(p, str)}
+    added = []
+    for raw in paths:
+        norm = _resolve_task_path(root, raw)
+        if not norm or _is_control_path(norm, controls):
+            continue
+        if norm in existing:
+            continue
+        existing.add(norm)
+        record.setdefault("protect", []).append(norm)
+        added.append(norm)
+    return added
+
+
+def _clean_task_candidates(record, now, dry_run, controls, trash_log_path,
+                           extra_protections, items):
+    """处理一个任务的到期候选。返回 (due, cleared, kept, changed)。"""
+    due = cleared = kept = 0
+    changed = False
+    block = _task_block_reason(record)
+    protections = list(extra_protections) + _task_protections(record)
+    remaining = []
+    for cand in record.get("candidates") or []:
+        path = cand["path"]
+        state = cand.get("state")
+        if state == "retired":
+            remaining.append(cand)
+            continue
+        if state == "protected" or _is_protected_path(path, protections):
+            if state != "protected":
+                cand["state"] = "protected"
+                changed = True
+            kept += 1
+            items.append({"path": path, "status": "kept", "reason": "protected",
+                          "category": cand.get("category"), "due": cand.get("due") or "-",
+                          "task": record.get("task"), "root": record.get("root")})
+            remaining.append(cand)
+            continue
+        due_at = parse_time(cand.get("due") or "")
+        if due_at is None:
+            kept += 1
+            items.append({"path": path, "status": "kept", "reason": "no-anchor",
+                          "category": cand.get("category"), "due": "-",
+                          "task": record.get("task"), "root": record.get("root")})
+            remaining.append(cand)
+            continue
+        if due_at > now:
+            kept += 1
+            items.append({"path": path, "status": "kept", "reason": "not-due",
+                          "category": cand.get("category"), "due": cand.get("due"),
+                          "task": record.get("task"), "root": record.get("root")})
+            remaining.append(cand)
+            continue
+        if block:
+            kept += 1
+            items.append({"path": path, "status": "kept", "reason": block,
+                          "category": cand.get("category"), "due": cand.get("due"),
+                          "task": record.get("task"), "root": record.get("root")})
+            remaining.append(cand)
+            continue
+        due += 1
+        if not os.path.lexists(path):
+            skip_reason, skip_detail = missing_skip_reason(path)
+            if skip_reason:
+                kept += 1
+                items.append({"path": path, "status": "skipped", "reason": skip_reason,
+                              "detail": skip_detail, "category": cand.get("category"),
+                              "due": cand.get("due"), "task": record.get("task"),
+                              "root": record.get("root")})
+                remaining.append(cand)
+                continue
+            if dry_run:
+                items.append({"path": path, "status": "would_drop",
+                              "category": cand.get("category"), "due": cand.get("due"),
+                              "task": record.get("task"), "root": record.get("root")})
+                remaining.append(cand)
+                continue
+            cleared += 1
+            changed = True
+            items.append({"path": path, "status": "missing",
+                          "category": cand.get("category"), "due": cand.get("due"),
+                          "task": record.get("task"), "root": record.get("root")})
+            continue
+        st, reason = _check_task_path(record.get("root") or "", path)
+        if reason or _is_control_path(path, controls):
+            cand["state"] = "retired"
+            cand["reason"] = reason or "control"
+            changed = True
+            kept += 1
+            items.append({"path": path, "status": "rejected",
+                          "reason": reason or "control", "category": cand.get("category"),
+                          "due": cand.get("due"), "task": record.get("task"),
+                          "root": record.get("root")})
+            remaining.append(cand)
+            continue
+        if not _candidate_identity_ok(cand, path, st):
+            cand["state"] = "retired"
+            cand["reason"] = "changed"
+            changed = True
+            kept += 1
+            items.append({"path": path, "status": "rejected", "reason": "changed",
+                          "category": cand.get("category"), "due": cand.get("due"),
+                          "task": record.get("task"), "root": record.get("root")})
+            remaining.append(cand)
+            continue
+        if dry_run:
+            items.append({"path": path, "status": "would_trash",
+                          "category": cand.get("category"), "due": cand.get("due"),
+                          "task": record.get("task"), "root": record.get("root")})
+            remaining.append(cand)
+            continue
+        try:
+            dest, backend = trash_path(path)
+        except Exception as exc:  # 失败就留着，下次再试
+            kept += 1
+            items.append({"path": path, "status": "error", "reason": str(exc),
+                          "category": cand.get("category"), "due": cand.get("due"),
+                          "task": record.get("task"), "root": record.get("root")})
+            remaining.append(cand)
+            continue
+        append_trash_log(trash_log_path, path, dest, backend)
+        cleared += 1
+        changed = True
+        items.append({"path": path, "status": "trashed", "trash_path": dest,
+                      "backend": backend, "category": cand.get("category"),
+                      "due": cand.get("due"), "task": record.get("task"),
+                      "root": record.get("root")})
+    record["candidates"] = remaining
+    return due, cleared, kept, changed
+
+
+def _strip_task_block(lines):
+    """移除上次写入的任务注释块；标记不成对时原样返回（不改台账）。"""
+    begin = None
+    end = None
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped == TASK_BLOCK_BEGIN and begin is None:
+            begin = index
+        elif stripped == TASK_BLOCK_END and begin is not None:
+            end = index
+            break
+    if begin is None or end is None:
+        return list(lines)
+    return list(lines[:begin]) + list(lines[end + 1:])
+
+
+def _render_task_block(state):
+    """把任务与候选路径写进台账注释块：旧脚本只当普通文本，不会误删这些路径。"""
+    tasks = state.get("tasks") or {}
+    if not tasks:
+        return []
+    lines = [TASK_BLOCK_BEGIN + "\n"]
+    for key in sorted(tasks):
+        record = tasks[key]
+        lines.append(
+            f"{TASK_BLOCK_PREFIX}task={record.get('task')} root={_display_path(record.get('root'))} "
+            f"phase={record.get('phase')} hold={'yes' if record.get('hold') else 'no'} "
+            f"frozen={'yes' if record.get('frozen') else 'no'} "
+            f"delivered={record.get('delivered_at') or '-'} "
+            f"accepted={record.get('accepted_at') or '-'} -->\n")
+        for cand in record.get("candidates") or []:
+            lines.append(
+                f"{TASK_BLOCK_PREFIX}candidate task={record.get('task')} "
+                f"cat={cand.get('category')} state={cand.get('state')} "
+                f"due={cand.get('due') or '-'} path={_display_path(cand.get('path'))} -->\n")
+        for raw in record.get("protect") or []:
+            lines.append(
+                f"{TASK_BLOCK_PREFIX}protect task={record.get('task')} "
+                f"path={_display_path(raw)} -->\n")
+    lines.append(TASK_BLOCK_END + "\n")
+    return lines
+
+
+def _read_lines(path):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return fh.readlines()
+    except (FileNotFoundError, OSError):
+        return []
+
+
+def _write_lines_atomic(path, lines):
+    tmp = path + f".sweep-{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.writelines(lines)
+    os.replace(tmp, path)
+
+
+def _row_under_protect(path_n, protect_paths):
+    for protected in protect_paths:
+        if path_n == protected or path_n.startswith(protected + os.sep):
+            return True
+    return False
+
+
+def _takeover_rows(lines, root, candidate_map, protect_paths):
+    """接管同路径旧条目：同一路径只留一个清理归属，避免新旧脚本同时清理。
+
+    返回 (新行列表, 被接管的路径列表)。自动行要求身份一致且同工作区；
+    旧人工行只接管工作区内、被显式点名的同一路径与受保护路径。
+    """
+    records, _header = _parse_records(lines)
+    kept = []
+    taken = []
+    for rec in records:
+        if rec["kind"] != "row":
+            kept.append(rec["line"])
+            continue
+        path_n = os.path.normpath(rec["path"])
+        auto_meta = _auto_meta_from_note(rec["note"])
+        if auto_meta is None and rec["tier"].strip() in AUTO_TIERS:
+            auto_meta = {}
+        if _row_under_protect(path_n, protect_paths):
+            taken.append(rec["path"])
+            continue
+        cand = candidate_map.get(path_n)
+        if cand is None:
+            kept.append(rec["line"])
+            continue
+        if auto_meta is not None:
+            if not auto_meta:
+                kept.append(rec["line"])
+                continue
+            if os.path.normpath(auto_meta["root"]) != os.path.normpath(root):
+                kept.append(rec["line"])
+                continue
+            if not _meta_dict_matches(cand.get("meta") or {}, auto_meta):
+                kept.append(rec["line"])
+                continue
+            taken.append(rec["path"])
+            continue
+        try:
+            common = os.path.commonpath([os.path.normpath(root), path_n])
+        except ValueError:
+            common = ""
+        if common == os.path.normpath(root):
+            taken.append(rec["path"])
+            continue
+        kept.append(rec["line"])
+    return kept, taken
+
+
+def _meta_dict_matches(left, right):
+    """两份元数据身份比对（都记录出生时间时要比对）。"""
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        return False
+    for key in ("dev", "ino", "mtime_ns", "size"):
+        try:
+            if int(left.get(key)) != int(right.get(key)):
+                return False
+        except (TypeError, ValueError):
+            return False
+    left_birth = int(left.get("birth_ns") or 0)
+    right_birth = int(right.get("birth_ns") or 0)
+    if left_birth and right_birth and left_birth != right_birth:
+        return False
+    return True
+
+
+def _hook_task_association(plan, state, root):
+    """本轮回复与本任务唯一关联：回复行 cleanup-task: ID 或成功的任务命令。
+
+    不按线程合并：同线程多任务各自用稳定 ID 定位，证据不足就返回 None。
+    """
+    if not plan or not root or state is None:
+        return None
+    tasks = state.get("tasks") or {}
+    ids = []
+    for task_id, workspace in plan.get("task_lines") or []:
+        if workspace:
+            ws_root = _safe_task_root(workspace)
+            if ws_root != root:
+                continue
+        ids.append(task_id)
+    if not ids:
+        ids = list(plan.get("task_commands") or [])
+    unique = []
+    for task_id in ids:
+        if task_id not in unique and _task_key(task_id, root) in tasks:
+            unique.append(task_id)
+    if len(unique) != 1:
+        return None
+    return tasks[_task_key(unique[0], root)]
+
+
+def _task_owns(state, root, path_n, meta):
+    """该路径是否已由某个任务持有同一身份（避免新旧/多任务重复纳入清理）。"""
+    if state is None or not isinstance(meta, dict):
+        return False
+    for record in (state.get("tasks") or {}).values():
+        if os.path.normpath(record.get("root") or "") != os.path.normpath(root):
+            continue
+        for cand in record.get("candidates") or []:
+            if cand.get("state") == "retired":
+                continue
+            if os.path.normpath(cand["path"]) != path_n:
+                continue
+            if _meta_dict_matches(cand.get("meta") or {}, meta):
+                return True
+    return False
+
+
+def _attach_hook_candidate(record, entry, now):
+    """本轮新建自动项按明确关联挂到任务上（不写旧式自动行，避免两处同时清理）。"""
+    path = os.path.normpath(entry["path"])
+    for cand in record.get("candidates") or []:
+        if os.path.normpath(cand["path"]) == path and cand.get("state") != "retired":
+            return False
+    meta = dict(entry.get("meta") or {})
+    meta["digest"] = _content_digest(path)
+    record.setdefault("candidates", []).append({
+        "path": path,
+        "category": "work",
+        "state": "pending",
+        "registered": _fmt_dt(now),
+        "delivered": None,
+        "due": (_fmt_dt(now + TASK_TTL["work"])
+                if not record.get("frozen") and record.get("phase") == "delivered"
+                else _candidate_due(record, "work")),
+        "meta": meta,
+        "reason": "",
+    })
+    record["marker"] = int(record.get("marker") or 0) + 1
+    return True
+
+
+def run_task(ledger_path, trash_log_path, task, action, root=None, *,
+             short=(), work=(), team=(), protect=(), source="-", now=None, dry_run=False):
+    """任务级生命周期入口（确定性时间可注入，便于自测）。"""
+    ledger_path = os.path.abspath(os.path.expanduser(ledger_path))
+    handle, locked = acquire_lock(ledger_path)
+    if not locked:
+        result = skipped_result(ledger_path, trash_log_path, dry_run)
+        result.update({"task": task, "action": action, "status": "skipped", "candidates": []})
+        return result
+    try:
+        result = _run_task_locked(ledger_path, trash_log_path, task, action, root,
+                                  short=short, work=work, team=team, protect=protect,
+                                  source=source, now=now, dry_run=dry_run)
+        result.setdefault("skipped", False)
+        return result
+    finally:
+        release_lock(handle)
+
+
+def _task_error(base, code, message):
+    out = dict(base)
+    out.update({"error": code, "line": message, "status": "error"})
+    return out
+
+
+def _run_task_locked(ledger_path, trash_log_path, task, action, root, *, short, work,
+                     team, protect, source, now, dry_run):
+    now = _resolve_now(now)
+    action = (action or "").strip().lower()
+    base = {
+        "task": task,
+        "action": action,
+        "root": None,
+        "status": "unknown",
+        "dry_run": dry_run,
+        "ledger": ledger_path,
+        "trash_log": os.path.abspath(os.path.expanduser(trash_log_path)),
+        "due": 0,
+        "cleared": 0,
+        "kept": 0,
+        "would_clear": 0,
+        "items": [],
+        "candidates": [],
+    }
+    if action not in TASK_ACTIONS:
+        return _task_error(base, "action",
+                           f"未知 action：{action or '(空)'}（可用：{'/'.join(TASK_ACTIONS)}）")
+    if not isinstance(task, str) or not TASK_ID_RE.match(task.strip()):
+        return _task_error(base, "task", "任务 ID 不合法（1-64 位字母数字与 ._@:-）")
+    task_id = task.strip()
+    real_root = _safe_task_root(root)
+    if not real_root:
+        return _task_error(base, "root", "工作区根不合法")
+    base["root"] = real_root
+
+    state, state_status = load_task_state(ledger_path)
+    if state_status == "corrupt":
+        return _task_error(base, "state-corrupt",
+                           "任务状态文件损坏，已保守跳过（不改状态、不删文件）")
+
+    tasks = state.setdefault("tasks", {})
+    key = _task_key(task_id, real_root)
+    record = tasks.get(key)
+    created = False
+    if record is None and action != "status":
+        record = _new_task_record(task_id, real_root, source, now)
+        tasks[key] = record
+        created = True
+    if record is None:
+        base.update({"status": "absent", "candidates": [],
+                     "line": f"任务 {task_id} 未登记（根：{real_root}）"})
+        return base
+
+    if action == "status":
+        return _task_status_result(record, now, base)
+    if source and source not in ("", "-"):
+        record["source"] = _safe_cell(source)
+
+    controls = _controls(ledger_path, trash_log_path)
+    before = copy.deepcopy(record)
+    items = []
+
+    protect_added = _add_protect_paths(record, list(protect or []), real_root, controls)
+    register_specs = []
+    for path in short or []:
+        norm = _resolve_task_path(real_root, path)
+        if norm:
+            register_specs.append((norm, "short"))
+    for path in work or []:
+        norm = _resolve_task_path(real_root, path)
+        if norm:
+            register_specs.append((norm, "work"))
+    for path in team or []:
+        norm = _resolve_task_path(real_root, path)
+        if norm:
+            register_specs.append((norm, "team"))
+    added, updated, rejected = _register_candidates(record, register_specs, now, controls)
+
+    phase_note = ""
+    if action == "begin":
+        record["phase"] = "begun"
+        record["frozen"] = True
+        record["begun_at"] = record.get("begun_at") or _fmt_dt(now)
+        phase_note = "返工/开工中，冻结旧清理直到交付"
+    elif action == "deliver":
+        repeat = (record.get("phase") == "delivered"
+                  and int(record.get("marker") or 0) == int(record.get("delivered_marker") or 0))
+        record["phase"] = "delivered"
+        record["delivered_at"] = _fmt_dt(now)
+        record["frozen"] = False
+        if repeat:
+            phase_note = "无新变更，不续期"
+        else:
+            record["anchor"] = _fmt_dt(now)
+            record["delivered_marker"] = int(record.get("marker") or 0)
+            for cand in record["candidates"]:
+                if cand.get("state") in ("pending", "protected"):
+                    cand["due"] = _fmt_dt(now + TASK_TTL[cand["category"]])
+                    cand["delivered"] = _fmt_dt(now)
+            phase_note = "已交付，重置静默起点（short 24h / work 72h / team 168h）"
+        if record.get("hold"):
+            phase_note += "；显式暂停仍生效"
+    elif action == "hold":
+        record["hold"] = True
+        record["hold_since"] = record.get("hold_since") or _fmt_dt(now)
+        phase_note = "已显式暂停（无限期，交付/返工不清除）"
+    elif action == "resume":
+        was_hold = bool(record.get("hold"))
+        record["hold"] = False
+        record["hold_since"] = None
+        if was_hold:
+            for cand in record["candidates"]:
+                if cand.get("state") in ("pending", "protected"):
+                    cand["due"] = _fmt_dt(now + TASK_TTL[cand["category"]])
+            record["anchor"] = _fmt_dt(now)
+        phase_note = "已恢复计时" if was_hold else "当前没有显式暂停"
+    elif action == "accept":
+        if record.get("hold"):
+            return _task_error(base, "hold",
+                               "任务处于显式暂停，不能提前验收清理（先 resume）")
+        if record.get("frozen") or record.get("phase") == "begun":
+            return _task_error(base, "rework",
+                               "任务正在返工/尚未交付，不能提前验收清理（先 deliver）")
+        if not record.get("delivered_at") or record.get("phase") not in ("delivered", "accepted"):
+            return _task_error(base, "undelivered",
+                               "任务尚未交付，无法验收清理（先 deliver）")
+        record["phase"] = "accepted"
+        record["accepted_at"] = _fmt_dt(now)
+        for cand in record["candidates"]:
+            if cand.get("state") == "pending":
+                cand["due"] = _fmt_dt(now)
+                cand["accepted"] = True
+        phase_note = "已验收，确认的候选可提前清理"
+    elif action == "protect":
+        if not protect_added:
+            if not (protect or []):
+                return _task_error(base, "protect-missing",
+                                   "--action protect 需要至少一个 --protect 路径")
+            phase_note = "保护路径无变化（无效或已登记）"
+        else:
+            phase_note = "已加保护（不改期限、不交付、不算验收）"
+
+    record["updated"] = _fmt_dt(now)
+
+    due = cleared = kept = 0
+    task_items = []
+    cleanup_changed = False
+    if action not in ("status", "protect"):
+        due, cleared, kept, cleanup_changed = _clean_task_candidates(
+            record, now, dry_run, controls, trash_log_path, [], task_items)
+    items.extend(task_items)
+    record["updated"] = _fmt_dt(now)
+
+    state_dirty = (record != before) or created
+    if dry_run:
+        state_dirty = False
+
+    # 台账：接管同路径旧条目 + 重写任务注释块
+    ledger_lines = _read_lines(ledger_path)
+    ledger_changed = False
+    taken = []
+    new_lines = list(ledger_lines)
+    if not dry_run:
+        candidate_map = {
+            os.path.normpath(c["path"]): c for c in record["candidates"]
+            if c.get("state") != "retired"
+        }
+        protect_paths = [os.path.normpath(p) for p in record.get("protect") or []
+                         if isinstance(p, str)]
+        new_lines, taken = _takeover_rows(new_lines, real_root, candidate_map, protect_paths)
+        body = _strip_task_block(new_lines)
+        block = _render_task_block(state)
+        if body and not body[-1].endswith("\n"):
+            body[-1] = body[-1] + "\n"
+        if not body and block:
+            body = [LEDGER_HEADER]
+        new_lines = body + block
+        ledger_changed = new_lines != ledger_lines
+
+    if state_dirty and not dry_run:
+        if not save_task_state(ledger_path, state):
+            return _task_error(base, "state-write", "任务状态写入失败，已保守跳过（未删文件）")
+    if ledger_changed and not dry_run:
+        try:
+            _write_lines_atomic(ledger_path, new_lines)
+        except OSError as exc:
+            base["ledger_error"] = str(exc)
+
+    candidates_view = []
+    for cand in record.get("candidates") or []:
+        candidates_view.append({
+            "path": cand["path"],
+            "category": cand.get("category"),
+            "state": cand.get("state"),
+            "due": cand.get("due") or "-",
+            "reason": cand.get("reason") or "",
+        })
+
+    summary_parts = [f"任务 {task_id}（{real_root}）"]
+    if phase_note:
+        summary_parts.append(phase_note)
+    if created:
+        summary_parts.insert(1, "新建")
+    if added:
+        summary_parts.append(f"新登记 {added}")
+    if updated:
+        summary_parts.append(f"重新纳入 {updated}")
+    if rejected:
+        summary_parts.append(f"拒绝 {rejected}")
+    if protect_added:
+        summary_parts.append("保护 " + "、".join(protect_added))
+    if taken:
+        summary_parts.append(f"接管旧条目 {len(taken)}：" + "；".join(taken))
+    summary_parts.append(f"到期 {due} / 清 {cleared} / 留 {kept}")
+    if dry_run:
+        summary_parts.append(f"dry-run：将清 {sum(1 for it in items if it['status'] in ('would_trash', 'would_drop'))}，未改动")
+    moved = [it for it in items if it["status"] == "trashed"]
+    if moved:
+        summary_parts.append("已移入废纸篓/回收站：" + "；".join(
+            f'{it["path"]} → {it.get("trash_path", "")}' for it in moved))
+    rejected_items = [it for it in items if it["status"] == "rejected"]
+    if rejected_items:
+        summary_parts.append("核验未过（保留文件）：" + "；".join(
+            f'{it["path"]}（{it.get("reason", "")}）' for it in rejected_items))
+    held_items = [it for it in items if it.get("reason") in ("hold", "frozen", "protected")]
+    if held_items:
+        summary_parts.append("未清理（保护/暂停/冻结）：" + "；".join(it["path"] for it in held_items))
+
+    base.update({
+        "status": record.get("phase"),
+        "state": record.get("phase"),
+        "hold": bool(record.get("hold")),
+        "frozen": bool(record.get("frozen")),
+        "created": created,
+        "delivered_at": record.get("delivered_at"),
+        "accepted_at": record.get("accepted_at"),
+        "source": record.get("source"),
+        "registered": added,
+        "updated_candidates": updated,
+        "rejected": rejected,
+        "protected_added": protect_added,
+        "taken_over": taken,
+        "due": due,
+        "cleared": cleared,
+        "kept": kept,
+        "would_clear": sum(1 for it in items if it["status"] in ("would_trash", "would_drop")),
+        "items": items,
+        "candidates": candidates_view,
+        "blocked": _task_block_reason(record),
+        "line": " ｜ ".join(summary_parts),
+    })
+    return base
+
+
+def _task_status_result(record, now, base):
+    view = []
+    due_count = 0
+    block = _task_block_reason(record)
+    for cand in record.get("candidates") or []:
+        due_at = parse_time(cand.get("due") or "")
+        state = cand.get("state")
+        if state == "pending" and due_at is not None and due_at <= now:
+            due_count += 1
+            state = "due" if not block else f"due-{block}"
+        view.append({
+            "path": cand["path"],
+            "category": cand.get("category"),
+            "state": state,
+            "due": cand.get("due") or "-",
+            "reason": cand.get("reason") or "",
+        })
+    phase_text = {
+        "open": "已登记未交付",
+        "begun": "返工/开工中（冻结）",
+        "delivered": "已交付",
+        "accepted": "已验收",
+    }.get(record.get("phase"), record.get("phase"))
+    if record.get("hold"):
+        phase_text += "·显式暂停"
+    parts = [f"任务 {record.get('task')}（{record.get('root')}）", phase_text]
+    parts.append(f"候选 {len(view)} / 到期 {due_count}")
+    if view:
+        parts.append("；".join(
+            f'{c["path"]}（{c["category"]}，{c["state"]}，到期 {c["due"]}）' for c in view))
+    if record.get("protect"):
+        parts.append("保护：" + "；".join(record["protect"]))
+    base.update({
+        "status": record.get("phase"),
+        "state": record.get("phase"),
+        "hold": bool(record.get("hold")),
+        "frozen": bool(record.get("frozen")),
+        "delivered_at": record.get("delivered_at"),
+        "accepted_at": record.get("accepted_at"),
+        "source": record.get("source"),
+        "due": due_count,
+        "cleared": 0,
+        "kept": len(view),
+        "would_clear": 0,
+        "items": [],
+        "candidates": view,
+        "blocked": block,
+        "protect": list(record.get("protect") or []),
+        "line": " ｜ ".join(parts),
+    })
+    return base
+
+
 def run(ledger_path, trash_log_path, dry_run, hook_event=None, now=None):
     ledger_path = os.path.abspath(os.path.expanduser(ledger_path))
     handle, locked = acquire_lock(ledger_path)
@@ -1122,11 +2230,21 @@ def _run_locked(ledger_path, trash_log_path, dry_run, hook_event=None, now=None)
         now = dt.datetime.now()
     elif isinstance(now, (int, float)):
         now = dt.datetime.fromtimestamp(now)
+    task_state, task_state_status = load_task_state(ledger_path)
+    if task_state_status == "corrupt":
+        # 状态读不出来时保护项未知：不删文件、不改台账、也不补登自动项
+        result = skipped_result(ledger_path, trash_log_path, dry_run)
+        result.update({"skipped": True, "conservative": True, "state": "corrupt",
+                       "line": "任务状态文件损坏，已保守跳过（不改台账、不删文件）"})
+        return result
     hook_plan = build_hook_plan(hook_event) if hook_event is not None else None
     protections = hook_plan["protections"] if hook_plan else []
     entries = hook_plan["entries"] if hook_plan else []
     protected_candidates = hook_plan["protected_candidates"] if hook_plan else []
     thread_id = hook_plan.get("thread_id", "-") if hook_plan else "-"
+    task_protects = []
+    for _key, _record in (task_state.get("tasks") or {}).items():
+        task_protects.extend(_task_protections(_record))
 
     try:
         with open(ledger_path, "r", encoding="utf-8") as fh:
@@ -1170,7 +2288,9 @@ def _run_locked(ledger_path, trash_log_path, dry_run, hook_event=None, now=None)
                           and rec["source"] == thread_id
                           and hook_plan.get("root") in (None, auto_meta["root"])
                           and _unresolved_keep(hook_plan.get("response_text", ""), auto_meta["root"], path_n))
-        if auto_meta is not None and (_is_protected_path(path_n, row_protections) or uncertain_keep):
+        if auto_meta is not None and (_is_protected_path(path_n, row_protections)
+                                      or _is_protected_path(path_n, task_protects)
+                                      or uncertain_keep):
             if dry_run:
                 kept_lines.append(rec["line"])
                 items.append({"path": path, "project": project, "tier": tier, "due": due_text,
@@ -1309,20 +2429,63 @@ def _run_locked(ledger_path, trash_log_path, dry_run, hook_event=None, now=None)
         items.append({"path": path, "project": project, "tier": tier, "due": due_text,
                       "status": "trashed", "trash_path": dest, "backend": backend})
 
+    # --- 任务级静默清理：到期候选（保护/暂停/冻结优先） -------------------
+    task_items = []
+    task_due = task_cleared = task_kept = 0
+    task_changed = False
+    tasks = task_state.get("tasks") or {}
+    if tasks:
+        task_controls = _controls(ledger_path, trash_log_path)
+        for _key in sorted(tasks):
+            record = tasks[_key]
+            d, c, k, ch = _clean_task_candidates(
+                record, now, dry_run, task_controls, trash_log_path,
+                protections + task_protects, task_items)
+            task_due += d
+            task_cleared += c
+            task_kept += k
+            task_changed = task_changed or ch
+        if task_changed and not dry_run:
+            if not save_task_state(ledger_path, task_state):
+                task_items.append({"path": "", "status": "error",
+                                   "reason": "任务状态写入失败"})
+                task_changed = False
+
     auto_registered = 0
     auto_would_register = 0
+    auto_attached = 0
     auto_protected = len(protected_candidates)
     for path in protected_candidates:
         auto_events.append({"path": path, "status": "protected"})
+    assoc_task = (_hook_task_association(hook_plan, task_state, hook_plan.get("root"))
+                  if hook_plan else None)
     new_rows = []
     seen_new = set()
     for entry in entries:
         path_n = os.path.normpath(entry["path"])
         if path_n in existing_paths or path_n in seen_new:
             continue
-        if _is_protected_path(path_n, protections):
+        if _is_protected_path(path_n, protections) or _is_protected_path(path_n, task_protects):
             auto_protected += 1
             auto_events.append({"path": entry["path"], "status": "protected"})
+            continue
+        if _task_owns(task_state, entry["root"], path_n, entry["meta"]):
+            # 该路径已由某个任务持有同一身份：不再写旧式自动行，避免两处同时清理
+            auto_events.append({"path": entry["path"], "status": "already-owned"})
+            continue
+        if assoc_task is not None:
+            if dry_run:
+                auto_would_register += 1
+                auto_events.append({"path": entry["path"], "status": "would-attach",
+                                    "task": assoc_task.get("task")})
+                continue
+            if _attach_hook_candidate(assoc_task, entry, now):
+                auto_attached += 1
+                if save_task_state(ledger_path, task_state):
+                    auto_events.append({"path": entry["path"], "status": "attached",
+                                        "task": assoc_task.get("task")})
+                else:
+                    auto_attached -= 1
             continue
         seen_new.add(path_n)
         if dry_run:
@@ -1351,13 +2514,29 @@ def _run_locked(ledger_path, trash_log_path, dry_run, hook_event=None, now=None)
         kept_lines.extend(new_rows)
         changed = True
 
+    if not dry_run:
+        # 任务块写进台账注释：路径可查，旧脚本只当普通文本、不会误删这些行
+        body = _strip_task_block(kept_lines)
+        block = _render_task_block(task_state)
+        if body and not body[-1].endswith("\n"):
+            body[-1] = body[-1] + "\n"
+        if not body and block:
+            body = [LEDGER_HEADER]
+        rendered = body + block
+        if rendered != kept_lines:
+            kept_lines = rendered
+            changed = True
+
     if changed and not dry_run:
         tmp = ledger_path + f".sweep-{os.getpid()}.tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             fh.writelines(kept_lines)
         os.replace(tmp, ledger_path)
 
-    kept = auto_registered + sum(1 for it in items if it["status"] in ("kept", "rejected", "error", "skipped"))
+    due += task_due
+    cleared += task_cleared
+    kept = (auto_registered + task_kept +
+            sum(1 for it in items if it["status"] in ("kept", "rejected", "error", "skipped")))
     would = sum(1 for it in items if it["status"] in ("would_trash", "would_drop"))
     summary = f"到期 {due} / 清 {cleared} / 留 {kept}"
     moved = [it for it in items if it["status"] == "trashed"]
@@ -1368,6 +2547,25 @@ def _run_locked(ledger_path, trash_log_path, dry_run, hook_event=None, now=None)
             summary += f" ｜ 将自动登记 {auto_would_register}"
     if auto_registered:
         summary += f" ｜ 自动登记 {auto_registered}"
+    if auto_attached:
+        summary += f" ｜ 关联任务 {auto_attached}"
+    if task_items:
+        moved_task = [it for it in task_items if it["status"] == "trashed"]
+        if moved_task:
+            summary += " ｜ 任务到期清理：" + "；".join(
+                f'{it["path"]} → {it.get("trash_path", "")}' for it in moved_task)
+        blocked = [it for it in task_items
+                   if it.get("reason") in ("hold", "frozen", "protected")]
+        if blocked:
+            summary += " ｜ 任务未清（保护/暂停/冻结）：" + "；".join(
+                f'{it["path"]}（{it["reason"]}）' for it in blocked)
+        task_rejected = [it for it in task_items if it["status"] == "rejected"]
+        if task_rejected:
+            summary += " ｜ 任务候选核验未过（保留）：" + "；".join(
+                f'{it["path"]}（{it.get("reason", "")}）' for it in task_rejected)
+        if dry_run and any(it["status"] in ("would_trash", "would_drop") for it in task_items):
+            summary += " ｜ 任务将清：" + "；".join(
+                it["path"] for it in task_items if it["status"] in ("would_trash", "would_drop"))
     if auto_protected:
         summary += f" ｜ 保护未登记 {auto_protected}"
     if auto_retracted:
@@ -1410,6 +2608,10 @@ def _run_locked(ledger_path, trash_log_path, dry_run, hook_event=None, now=None)
         "auto_protected": auto_protected,
         "auto_retracted": auto_retracted,
         "auto_cancelled": auto_cancelled,
+        "auto_attached": auto_attached,
+        "task_items": task_items,
+        "task_cleared": task_cleared,
+        "task_due": task_due,
         "line": summary,
     }
 
@@ -1434,7 +2636,7 @@ def read_hook_event(stream):
         return None
 
 
-def main(argv=None):
+def _build_parser():
     parser = argparse.ArgumentParser(description="cleanup 台账到期清扫：到期条目移入废纸篓/回收站")
     parser.add_argument("--ledger", default=DEFAULT_LEDGER, help="台账路径（默认 ~/.agents/cleanup-ledger.md）")
     parser.add_argument("--trash-log", default=DEFAULT_TRASH_LOG, help="移入废纸篓日志（默认 ~/.agents/cleanup-trash.log）")
@@ -1442,13 +2644,41 @@ def main(argv=None):
     parser.add_argument("--json", action="store_true", help="输出 JSON")
     parser.add_argument("--alma-hook", action="store_true",
                         help="从 stdin 读取 Alma chat.message.didReceive 事件并补登记（仅在内存处理）")
+    # --- 任务级静默清理 ---
+    parser.add_argument("--task", default=None, help="任务 ID（配合 --action，同会话多任务靠它区分）")
+    parser.add_argument("--action", default=None,
+                        help="任务动作：" + "/".join(TASK_ACTIONS))
+    parser.add_argument("--root", default=None, help="工作区根（默认当前目录）")
+    parser.add_argument("--source", default="-", help="来源线程标识（仅记录，不用于关联任务）")
+    parser.add_argument("--short", action="append", default=[], metavar="PATH",
+                        help="短保候选，可重复；交付后 24 小时")
+    parser.add_argument("--work", action="append", default=[], metavar="PATH",
+                        help="工作候选，可重复；交付后 72 小时")
+    parser.add_argument("--team", action="append", default=[], metavar="PATH",
+                        help="协作候选（线程/服务上下文副本），可重复；交付后 168 小时")
+    parser.add_argument("--protect", action="append", default=[], metavar="PATH",
+                        help="保护路径（文件或目录），可重复；保护优先，不清理")
+    return parser
+
+
+def main(argv=None):
+    parser = _build_parser()
     args = parser.parse_args(argv)
-    hook_event = read_hook_event(sys.stdin) if args.alma_hook else None
-    result = run(args.ledger, args.trash_log, args.dry_run, hook_event=hook_event)
+    if args.action is not None or args.task is not None:
+        if not args.action:
+            parser.error("--task 需要配合 --action " + "/".join(TASK_ACTIONS))
+        if not args.task:
+            parser.error("--action 需要配合 --task ID")
+        result = run_task(args.ledger, args.trash_log, args.task, args.action, args.root,
+                          short=args.short, work=args.work, team=args.team,
+                          protect=args.protect, source=args.source, dry_run=args.dry_run)
+    else:
+        hook_event = read_hook_event(sys.stdin) if args.alma_hook else None
+        result = run(args.ledger, args.trash_log, args.dry_run, hook_event=hook_event)
     if args.json:
         print(json.dumps(result, ensure_ascii=False))
     else:
-        print(result["line"])
+        print(result.get("line", ""))
     return 0
 
 
