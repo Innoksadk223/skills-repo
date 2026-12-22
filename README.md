@@ -65,6 +65,7 @@ Pi、Claude Code、Codex 和 Alma 可通过同一个[任务清理脚本](skills/
 | `rtk` | CLI 输出压缩，降低 LLM token（工具，非 skill 包） | [rtk-ai/rtk](https://github.com/rtk-ai/rtk) · `brew install rtk` 后 `rtk init -g --agent hermes`（Claude/Codex 见上游） |
 | `modern-web-guidance` | 查 HTML/CSS 与客户端 JS 的现代最佳实践，写界面前先检索 | [GoogleChrome/modern-web-guidance](https://github.com/GoogleChrome/modern-web-guidance) · `npx modern-web-guidance@latest install`（交互向导，需 Node 22+） |
 | `ppt-master` | AI 生成可编辑 PPTX：从文档或主题生成、页面重建、美化、模板填充 | [hugohe3/ppt-master](https://github.com/hugohe3/ppt-master) · `git clone https://github.com/hugohe3/ppt-master.git` 后 `pip install -r requirements.txt`（也可 `npx skills add hugohe3/ppt-master`，仍需补装依赖） |
+| `arch-canvas` | 本地架构协同画板（独立工具 + `SKILL.md`）：`.arch.md` 语义与 `.layout.json` 坐标分离、零依赖 Node HTTP/SSE 热同步 | [Innoksadk223/arch-canvas](https://github.com/Innoksadk223/arch-canvas) · `git clone https://github.com/Innoksadk223/arch-canvas.git`，按仓库 README 构建前端并复制 `skill/SKILL.md` 到技能目录（替换仓库路径） |
 
 ## 目录结构
 
