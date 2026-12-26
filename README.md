@@ -40,6 +40,8 @@ Pi、Claude Code、Codex 和 Alma 可通过同一个[任务清理脚本](skills/
 
 说不清自己想要什么效果，或者想让人把口头描述翻成能直接用的提示词时用它。它会先查本地多领域 Wiki，把「防抖」「视差滚动」这类说法对到准确的词条，再写成提示词；点名查 Wiki、收 Wiki、校 Wiki 也走它。有歧义时它会用白话反问你的意思，你只要提示词时它只给可复制的正文。它不执行代码，也不自动往 Wiki 里写东西。
 
+词条库要自备：仓库不带库内容，需要一份按 `references/schema.md` 写的 Markdown 词条目录（同格式的其他词条库也行），用 `--vault` 或 `KNOWLEDGE_WIKI_DIR` 指过去。第一次先跑 `index` 建索引（需要 `pypinyin` 和 `pyyaml`），之后 `search` 会在库变动时自动重建；`check` 和 `digest` 不用索引。
+
 ## 安装与更新
 
 可以直接告诉 AI：“把本仓库的 cleanup 和 plain-output 安装到我正在使用的 Agent。”
