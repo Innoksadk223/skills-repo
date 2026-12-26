@@ -4,7 +4,7 @@
 
 本文供人和 AI 共同阅读，介绍技能、安装与使用；仓库维护规则见 [AGENTS.md](AGENTS.md)。知识库相关技能位于独立仓库 [`kb-skills-repo`](https://github.com/Innoksadk223/kb-skills-repo)。
 
-## 本仓库技能（4 个）
+## 本仓库技能（5 个）
 
 发布清单以 Git 跟踪的技能目录为准，不包含被忽略的本机技能。点击技能名查看完整规则。
 
@@ -14,6 +14,7 @@
 | [image-prompt-designer](skills/image-prompt-designer/SKILL.md) | 把文字需求或成品图片整理成可直接使用的生图提示词，并可保存、复用视觉风格；不直接生成图片。 |
 | [uiux-prompt-designer](skills/uiux-prompt-designer/SKILL.md) | 通过逐模块确认设计规则或识图提取规则，生成给 AI 设计与实现 UI 的通用提示词；不直接实现或审查界面。 |
 | [plain-output](skills/plain-output/SKILL.md) | 写中文回复或文档时主动遵循的表达规范：每句话带来新信息、判断落在依据上、用日常白话讲清事情；程度词堆叠、名词化、模糊限定、一句多转折、防御性篠垫由自带的 `checks/` 脚本机械判定，需要判断的条目留在文件里，属于写作规范，不是润色流程。 |
+| [prompt-translator](skills/prompt-translator/SKILL.md) | 把口语里的效果、体验和限制对到多领域 Wiki 的词条上，再写成能直接交给目标工具的提示词；也负责查 Wiki、收 Wiki 和校 Wiki。 |
 
 ## 各技能怎么用
 
@@ -34,6 +35,10 @@ Pi、Claude Code、Codex 和 Alma 可通过同一个[任务清理脚本](skills/
 ### plain-output
 
 装好后 AI 写中文回复和文档时会一直遵循，不用每次点名。它约束的是表达：每句话带新信息，判断给出依据，用日常白话把事说清，不改动原样引文、代码、命令和路径。程度词堆叠、名词化、模糊限定这类能机械判定的毛病，由自带的 `checks/cli.mjs` 脚本检查。它是写作规范，不是润色流程。
+
+### prompt-translator
+
+说不清自己想要什么效果，或者想让人把口头描述翻成能直接用的提示词时用它。它会先查本地多领域 Wiki，把「防抖」「视差滚动」这类说法对到准确的词条，再写成提示词；点名查 Wiki、收 Wiki、校 Wiki 也走它。有歧义时它会用白话反问你的意思，你只要提示词时它只给可复制的正文。它不执行代码，也不自动往 Wiki 里写东西。
 
 ## 安装与更新
 
