@@ -34,13 +34,13 @@ description: 提示词翻译器（前置查词，不限领域）：用户口语�
 
 ## maintain
 
-本地工具 `scripts/translator_tool.py` 用 Python 3.9+。离线建库与自动重建需 PyYAML 与 pypinyin；在线只读 `probe` 无需这两个包。正式 Wiki 只由 Mac（INNO-mac）写入。路径按 `--vault` → `KNOWLEDGE_WIKI_DIR` → `~/Downloads/Knowledge-Wiki` 选择，指定路径不存在就停止。其他机器只读查看副本时用 `--vault` 显式指定。
+本地工具 `scripts/translator_tool.py` 用 Python 3.9+。离线建库与自动重建需 PyYAML 与 pypinyin；在线只读 `probe` 无需这两个包。正式 Wiki 只由 Mac（INNO-mac）写入，放在 iCloud 的 `Knowledge-Wiki`（macOS：`~/Library/Mobile Documents/com~apple~CloudDocs/Knowledge-Wiki`）。路径按 `--vault` → `KNOWLEDGE_WIKI_DIR` → 该 iCloud 路径选择，指定路径不存在就停止。其他机器只读同一份 iCloud 副本，用 `KNOWLEDGE_WIKI_DIR` 或 `--vault` 指到本机 iCloud 路径，不写入。
 
 ```sh
 t="$HOME/.agents/skills/prompt-translator/scripts/translator_tool.py"
-python3 "$t" check --vault "$HOME/Downloads/Knowledge-Wiki"
+python3 "$t" check --vault "$HOME/Library/Mobile Documents/com~apple~CloudDocs/Knowledge-Wiki"
 python3 "$t" search '防抖' --reindex --json
-python3 "$t" digest --vault "$HOME/Downloads/Knowledge-Wiki"
+python3 "$t" digest --vault "$HOME/Library/Mobile Documents/com~apple~CloudDocs/Knowledge-Wiki"
 python3 "$t" digest --dir "$HOME/.agents/skills/prompt-translator"
 ```
 

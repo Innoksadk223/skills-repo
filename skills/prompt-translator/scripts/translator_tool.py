@@ -140,15 +140,17 @@ def vault(override):
     if explicit:
         choices = [Path(explicit).expanduser()]
     else:
-        choices = [Path.home() / 'Downloads/Knowledge-Wiki']
+        choices = [Path.home() / 'Library/Mobile Documents/com~apple~CloudDocs/Knowledge-Wiki']
+        if sys.platform == 'win32':
+            choices.append(Path.home() / 'Downloads/Knowledge-Wiki')
     for path in choices:
         if path.is_dir():
             return path.resolve()
-    raise ValueError('找不到知识库，请检查 --vault、KNOWLEDGE_WIKI_DIR 或 ~/Downloads/Knowledge-Wiki 路径')
+    raise ValueError('找不到知识库，请检查 --vault、KNOWLEDGE_WIKI_DIR 或 iCloud 的 Knowledge-Wiki 路径')
 
 
 def cache_path(root):
-    default = (Path.home() / 'Downloads/Knowledge-Wiki').resolve()
+    default = (Path.home() / 'Library/Mobile Documents/com~apple~CloudDocs/Knowledge-Wiki').resolve()
     if Path(root).resolve() == default:
         return CACHE
     import hashlib
