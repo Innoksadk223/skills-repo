@@ -161,25 +161,58 @@ export const RULES = [
     },
   },
   {
-    id: 'short-format',
-    zh: '短答不铺格式',
+    id: 'long-paragraph',
+    zh: '短段分层',
     severity: 'warn',
     detect(text) {
-      const chars = text.replace(/\s/g, '').length;
-      if (chars >= 200) return [];
-      const headings = text.match(/^[ \t]*#{1,6} /gm) ?? [];
-      const listItems = text.match(/^[ \t]*[-*] /gm) ?? [];
-      if (headings.length + listItems.length < 2) return [];
-      return [
-        {
-          rule: 'short-format',
-          zh: '短答不铺格式',
-          severity: 'warn',
-          message: `${chars} 字的短答里带了 ${headings.length} 个标题、${listItems.length} 个列表项`,
-          index: 0,
-          excerpt: text.trim().slice(0, 40),
-        },
-      ];
+      const found = [];
+      const lines = text.split('\n');
+      let inFence = false;
+      let offset = 0;
+      let paraStart = -1;
+      let paraLines = [];
+
+      const flush = () => {
+        if (paraLines.length === 0) return;
+        const body = paraLines.join('');
+        const chars = body.replace(/\s+/g, '').length;
+        if (chars > 120) {
+          found.push({
+            rule: 'long-paragraph',
+            zh: '短段分层',
+            severity: 'warn',
+            message: `单段 ${chars} 字（超过 120 字），建议拆短或改短列表`,
+            index: paraStart,
+            excerpt: body.trim().slice(0, 40),
+          });
+        }
+        paraStart = -1;
+        paraLines = [];
+      };
+
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (/^(```|~~~)/.test(trimmed)) {
+          flush();
+          inFence = !inFence;
+        } else if (inFence) {
+          // 跳过代码块
+        } else if (
+          !trimmed ||
+          /^#{1,6}\s/.test(trimmed) ||
+          /^(?:[-*+]|\d+\.)\s/.test(trimmed) ||
+          /^\|/.test(trimmed) ||
+          /^([-*_])\1{2,}$/.test(trimmed)
+        ) {
+          flush();
+        } else {
+          if (paraStart === -1) paraStart = offset;
+          paraLines.push(trimmed);
+        }
+        offset += line.length + 1;
+      }
+      flush();
+      return found;
     },
   },
 ];
