@@ -2,6 +2,7 @@
 name: plain-output
 description: >
   必读中文表达规范：所有面向用户的中文自然语言输出必须遵循；即使未要求润色也适用，不改动原样引文、代码、命令、路径与结构化数据。
+always-inject: true
 ---
 
 # 通用中文表达规范

@@ -51,7 +51,7 @@ Pi、Claude Code、Codex 和 Alma 可通过同一个[任务清理脚本](skills/
 3. 优先链接到本仓库，便于后续读取更新；复制安装则需再次同步。更新前检查本地修改，不强制覆盖。
 4. 安装后确认 Agent 能发现技能、所需工具可用，并说明调用方式。
 
-技能的自动触发取决于 Agent 配置，安装不等于增加自动执行钩子。对于 `plain-output` 这类需始终遵循的技能，确认当前 Agent 已自动注入；若没有，再在核心规则文件（如 `AGENTS.md`、`CLAUDE.md`、`SOUL.md`）中加入必读规则。用户画像 `USER.md` 的读取由各 Agent 自身的注入配置负责，不依赖本仓库技能。
+技能的自动触发取决于 Agent 配置，安装不等于增加自动执行钩子。对于 `plain-output` 这类需始终遵循的技能，确认当前 Agent 已自动注入；若没有，再在核心规则文件（如 `AGENTS.md`、`CLAUDE.md`、`SOUL.md`）中加入必读规则。Alma 会读取 SKILL.md frontmatter 的 `always-inject: true`，把该技能每轮都列进技能列表（只列名称和简介，全文仍按需读取）；本仓库的 `cleanup`、`plain-output`、`prompt-translator` 已加，其他宿主不识别这个字段，会忽略。用户画像 `USER.md` 的读取由各 Agent 自身的注入配置负责，不依赖本仓库技能。
 
 若宿主支持自动注入（如 Pi 扩展、Claude Code `@path` 引入、Codex `SessionStart` 钩子），可在用户确认后一并配置；修改任何宿主配置前先确认。
 
